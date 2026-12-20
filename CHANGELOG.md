@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Windows: apps put there by an NSIS installer for one user (Tauri and electron-builder
+  make such installers) can be checked for and updated, with the CLI or the library.
+  praeco checks the download while the app runs, then closes the app, runs the installer
+  silently in the same folder and starts the app again. See Windows in the README.
+- `hand_over` for Windows apps that link praeco and update themselves.
+- `--publisher-key` (`InstallOptions::publisher_key`) also requires a signature by the
+  publisher's own minisign key, which must name the version.
+- `--require-signed` refuses a release without a packslip signature, also the first time.
+- `InstallKind`, `InstallOptions` and `Env` have new variants and fields, which matters to
+  code that matches on or builds them in full. `restart::make_session_leader` is now
+  `sys::detach`.
+
 ## 0.4.0 (2026-11-02)
 
 Signed releases, built on [packslip](https://github.com/jdx/packslip). The signed

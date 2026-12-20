@@ -759,6 +759,7 @@ fn cmd_install_in_terminal(a: &Args) -> Result<()> {
 
 /// Run the CLI with the process's arguments; returns the exit code.
 pub fn main_entry() -> i32 {
+    sys::keep_output_private();
     run(std::env::args_os().skip(1).collect())
 }
 

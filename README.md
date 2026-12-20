@@ -1,6 +1,6 @@
 # praeco
 
-Update checks and in-place updates for Linux desktop apps released on GitHub or Forgejo.
+Update checks and in-place updates for Linux and Windows desktop apps released on GitHub or Forgejo.
 
 praeco is a Rust library and a command-line tool. It does all the update logic: it
 asks a release source what is new, works out how the running app was installed,
@@ -19,7 +19,9 @@ praeco as a library can register their own update command instead, so nothing el
 to be installed. Elsewhere the same registrations work with `praeco update-all`, run by
 hand or from a timer. See [Updating with the system](#updating-with-the-system-init-and-update-all).
 
-Linux only, on x86_64 and aarch64; each release has static binaries for both. Asset
+Linux on x86_64 and aarch64; each release has static binaries for both. Windows support is new:
+see [Windows](#windows) for what works there; releases carry no Windows binary yet, so build it or
+use the library. Asset
 selection follows the machine's architecture (`x86_64`/`amd64`, `aarch64`/`arm64`, ...).
 
 **Signed releases, thanks to [packslip](https://github.com/jdx/packslip).** An app can
@@ -47,6 +49,8 @@ bigger, and building it from source needs a newer Rust and a C compiler.
 - [Install kinds and the exact commands](#install-kinds-and-the-exact-commands)
 - [Dialog mode, terminal mode and the fallback](#dialog-mode-terminal-mode-and-the-fallback)
 - [Restart](#restart)
+- [Windows](#windows)
+- [A publisher's own key](#a-publishers-own-key)
 - [Updating with the system: `init` and `update-all`](#updating-with-the-system-init-and-update-all)
   - [Launching praeco from an app](#launching-praeco-from-an-app)
 - [Shipping praeco with your app](#shipping-praeco-with-your-app)
@@ -186,7 +190,7 @@ Options for all commands:
 | Flag | Meaning |
 | --- | --- |
 | `--prereleases` | Include prereleases (default: stable only). For `install`, needed to install a prerelease version. |
-| `--asset-pattern KIND=GLOB` | Asset name pattern for `KIND` (`pacman`, `deb`, `rpm`, `appimage`, `tarball`). Repeatable; replaces that kind's defaults. `*` and `?` wildcards, case-insensitive. `{arch}` expands to the machine's architecture names. |
+| `--asset-pattern KIND=GLOB` | Asset name pattern for `KIND` (`pacman`, `deb`, `rpm`, `appimage`, `tarball`, `nsis`). Repeatable; replaces that kind's defaults. `*` and `?` wildcards, case-insensitive. `{arch}` expands to the machine's architecture names. |
 | `--token-env NAME` | Environment variable holding an API token (default `PRAECO_TOKEN`) |
 | `--appimage PATH`, `--appdir PATH` | The AppImage the app runs from and its mount directory. Default: the `APPIMAGE` and `APPDIR` environment variables. |
 
@@ -207,7 +211,10 @@ Options for all commands:
 | `--version VERSION` | Version to install (required); must be a release of the source |
 | `--exe PATH` | The running app's executable (required); decides the install kind |
 | `--mode dialog\|terminal` | `dialog` (default): permission prompt through polkit. `terminal`: open a terminal and use `sudo`. |
-| `--restart-pid PID` | The app's PID: it is sent SIGTERM and awaited before relaunch |
+| `--publisher-key KEY` | Also require a signature by this minisign public key. See [A publisher's own key](#a-publishers-own-key). |
+| `--require-signed` | Refuse a release without a packslip signature, also the first time praeco sees the app |
+| `--installer-arg ARG` | Windows: run the installer with this instead of `/S`. Repeatable. |
+| `--restart-pid PID` | The app's PID: it is asked to quit (SIGTERM; on Windows, as its close button would) and awaited before relaunch |
 | `--restart -- CMD ARGS...` | The command line that starts the new version. Everything after `--` belongs to it, so it must come last. Without `--restart-pid`, the command is just started. |
 | `--restart-timeout SECS` | How long to wait for the app to quit (default 30) |
 | `--detach` | Continue in a background process (new session) and return at once. See [Launching praeco from an app](#launching-praeco-from-an-app). |
@@ -288,7 +295,7 @@ an Install button at all:
 }
 ```
 
-`kind` is `pacman`, `deb`, `rpm`, `appimage`, `tarball` or `unsupported`.
+`kind` is `pacman`, `deb`, `rpm`, `appimage`, `tarball`, `nsis` or `unsupported`.
 `supported` is false for `unsupported`, and also when the latest release has no file
 for this kind and architecture; `reason` says which.
 
@@ -564,6 +571,60 @@ sends `SIGTERM`, and the new version starts from the detached copy.
 command with `std::process::Command::new(&praeco).args(...).spawn()`, `praeco` being
 the full path of the binary you ship, and tail the
 progress file the same way. The library path needs no file.
+
+## Windows
+
+praeco updates Windows apps that an [NSIS](https://nsis.sourceforge.io) installer put there for one
+user; Tauri and electron-builder make such installers.
+
+- **Detection.** The kind is `nsis` when an NSIS `uninstall.exe` (or `uninst.exe`) is beside the
+  executable and you can write to that folder. An app installed for all users needs administrator
+  rights, which praeco does not ask for: it is `unsupported`, and the reason says so.
+- **Asset.** `*setup*.exe`, for this architecture (`x64` counts as x86_64).
+- **Order.** Windows does not let a running program's file be replaced, so the app quits before the
+  install: download, check, ask the app to quit, run the installer, start the app. Until the download
+  has passed its checks the app is left alone. If the app does not quit in time, nothing is installed.
+  If the installer fails, the app is started again as it is on disk.
+- **The installer** runs as you, with `/S` (silent; `--installer-arg` changes it) and `/D=` the folder
+  the app is in. From the last check until it has started, the file is held open so that nothing can
+  change or replace it. An exit code other than 0 is a failure. An installer that stops halfway can
+  leave a mix of old and new files; praeco has no rollback.
+- **Quitting** is what the close button does (`WM_CLOSE`). An app that hides in the tray instead does
+  not quit, and the update stops with `restart_failed`.
+- **praeco inside the app's folder** would be in the installer's way, so it copies itself to a
+  temporary folder and goes on from there. Windows cannot hand over an exit code that way: the first
+  praeco leaves with 0 at once, so **go by the last event**, not the exit code. Use `--detach`, or read
+  the output until it closes.
+
+An app that links praeco as a library cannot replace itself while it runs. It calls `hand_over`, which
+downloads, checks and starts the installer without waiting, and then quits at once. The installer opens
+the app again. For one made by Tauri:
+
+```rust
+let mut opts = InstallOptions::new(Source::github("you/myapp")?, "1.0.5", std::env::current_exe()?);
+opts.installer_args = ["/P", "/R", "/UPDATE"].map(Into::into).to_vec();
+praeco::hand_over(&opts, &mut |event| show(event))?;
+std::process::exit(0);
+```
+
+## A publisher's own key
+
+A packslip signature says that the repository's release workflow made a file. Whoever takes over the
+repository can run that workflow too. An app that wants more than that builds in a
+[minisign](https://jedisct1.github.io/minisign/) public key, whose private half stays off GitHub, and
+passes it along (`--publisher-key`, or `InstallOptions::publisher_key`). Every release file then also
+needs a signature by that key, or it is refused (`signature_missing`, `signature_invalid`).
+
+- The signature is an asset named `<file>.minisig`, as minisign writes it, or `<file>.sig`, as Tauri's
+  signer does. The key is accepted in either tool's form.
+- Its **trusted comment must name the version**, as `version:1.2.3`, so an old file cannot be published
+  again as a new one: `minisign -S -t "version:1.2.3" -m FILE`, or
+  `tauri signer sign --app-version 1.2.3 FILE`.
+- It is checked besides the packslip signature or the checksum, not in their place. Add
+  `--require-signed` to insist on packslip too, also on the first update.
+- The key is yours to keep. Without it you cannot update the apps that have it built in.
+
+`update-all` does not know an app's key: an app that uses one registers its own update command.
 
 ## Updating with the system: `init` and `update-all`
 
@@ -1043,8 +1104,9 @@ Privilege handling:
 
 - **Only the package manager runs elevated, on a verified file.** praeco itself
   never runs as root unless you start it that way. The elevated process is
-  `pacman`, `apt-get`/`dpkg` or `dnf`/`rpm` with the arguments listed above. praeco
-  never executes anything it downloaded, and never runs a script or a shell.
+  `pacman`, `apt-get`/`dpkg` or `dnf`/`rpm` with the arguments listed above. On Linux praeco
+  never executes anything it downloaded, and never runs a script or a shell. On Windows it runs the
+  downloaded installer, as you and only after the checks; see [Windows](#windows).
 - **Privileged programs are not looked up on the user's `PATH`.** `pkexec`, `sudo` and
   the package managers come from `/usr/bin`, `/usr/sbin`, `/bin` and `/sbin` only, as
   absolute paths of files owned by root and not writable by group or others, and run
@@ -1069,7 +1131,7 @@ Privilege handling:
 
 ## Limitations
 
-- Linux only.
+- On Windows: only apps installed with NSIS for one user, and no `init`, `update-all` or terminal mode.
 - The tarball install needs the archive to contain the app's executable under the same
   file name, and does not delete files that a newer version no longer ships.
 - The polkit-agent probe is a heuristic (see above); pkexec's exit codes catch what

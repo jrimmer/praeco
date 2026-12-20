@@ -83,6 +83,9 @@ mod imp {
         }
     }
 
+    /// Only Windows hands handles on by itself.
+    pub fn keep_output_private() {}
+
     /// Keep running when the terminal closes.
     pub fn ignore_hangup() {
         use nix::sys::signal::{signal, SigHandler, Signal};
@@ -173,14 +176,21 @@ mod imp {
         OpenOptions::new().write(true).create_new(true).open(path)
     }
 
-    /// Make `cmd` start without a console and outside the caller's process group.
-    /// Also stops it inheriting this process's own output: a pipe held open by the
-    /// restarted app would leave whoever reads it waiting until the app quits.
-    pub fn detach(cmd: &mut Command) {
+    /// Stop programs started from here inheriting this process's own standard handles.
+    /// Windows passes on every inheritable handle, also ones a child is not told about,
+    /// and the child passes them on again. The restarted app would end up holding the
+    /// pipe praeco reports through, and whoever reads it would wait until the app quits.
+    /// A child that is to share the output still does: it gets a copy of its own.
+    pub fn keep_output_private() {
         for h in [io::stdout().as_raw_handle(), io::stderr().as_raw_handle(), io::stdin().as_raw_handle()] {
             // SAFETY: changes a flag on this process's own standard handles; a missing one only makes the call fail.
             unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) };
         }
+    }
+
+    /// Make `cmd` start without a console and outside the caller's process group.
+    pub fn detach(cmd: &mut Command) {
+        keep_output_private();
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
 
