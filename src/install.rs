@@ -217,6 +217,10 @@ fn plain_kind(kind: InstallKind) -> &'static str {
     }
 }
 
+fn admin(det: &Detection) -> &'static str {
+    if det.all_users { " Administrator permission is needed." } else { "" }
+}
+
 /// Where private temp directories go: `$TMPDIR` if it is an absolute path,
 /// else `/tmp`. A relative `TMPDIR` is ignored.
 pub fn temp_base(tmpdir: Option<OsString>) -> PathBuf {
@@ -267,7 +271,8 @@ pub fn install_after(opts: &InstallOptions, quit: &mut Quit, emit: &mut dyn FnMu
 pub type Quit<'a> = dyn FnMut(&mut dyn FnMut(&Event)) -> Result<()> + 'a;
 
 /// For a Windows app that links praeco and updates itself: download, check, start the
-/// installer, and return without waiting for it. The caller then quits at once, so its
+/// installer, and return without waiting for it (but after the permission prompt, for an app
+/// installed for all users; if that is refused, the app just goes on). The caller then quits at once, so its
 /// files can be replaced. The installer has to start the app again; `opts.installer_args`
 /// says how (`/P /R /UPDATE` for one made by Tauri). Returns the version.
 pub fn hand_over(opts: &InstallOptions, emit: &mut dyn FnMut(&Event)) -> Result<String> {
@@ -275,8 +280,8 @@ pub fn hand_over(opts: &InstallOptions, emit: &mut dyn FnMut(&Event)) -> Result<
     if !v.kind.quits_first() {
         return Err(Error::new(ErrorCode::Unsupported, format!("A {} has no installer to hand over to", plain_kind(v.kind))));
     }
-    emit(&Event::Installing { kind: v.kind, message: "Starting the installer. The app closes now and opens again when it is done.".into() });
-    installer::start(&v.file, &v.digest, &opts.installer_args, &v.det.target)?;
+    emit(&Event::Installing { kind: v.kind, message: format!("Starting the installer. The app closes now and opens again when it is done.{}", admin(&v.det)) });
+    installer::start(&v.file, &v.digest, &opts.installer_args, &v.det.target, v.det.all_users)?;
     // The installer runs from this folder, so it stays.
     let _ = v.dir.keep();
     Ok(v.version)
@@ -353,8 +358,8 @@ fn apply(opts: &InstallOptions, v: Verified, quit: &mut Quit, emit: &mut dyn FnM
         }
         InstallKind::Nsis => {
             quit(emit)?;
-            emit(&Event::Installing { kind, message: "Running the new version's installer.".into() });
-            installer::run(&file, &digest, &opts.installer_args, &det.target)?;
+            emit(&Event::Installing { kind, message: format!("Running the new version's installer.{}", admin(&det)) });
+            installer::run(&file, &digest, &opts.installer_args, &det.target, det.all_users)?;
         }
         InstallKind::AppImage => {
             emit(&Event::Installing { kind, message: format!("Replacing {} with the new version.", det.target.display()) });

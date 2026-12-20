@@ -217,6 +217,7 @@ Options for all commands:
 | `--restart-pid PID` | The app's PID: it is asked to quit (SIGTERM; on Windows, as its close button would) and awaited before relaunch |
 | `--restart -- CMD ARGS...` | The command line that starts the new version. Everything after `--` belongs to it, so it must come last. Without `--restart-pid`, the command is just started. |
 | `--restart-timeout SECS` | How long to wait for the app to quit (default 30) |
+| `--force-quit` | End the app if it has not quit by then. It can lose unsaved work. |
 | `--detach` | Continue in a background process (new session) and return at once. See [Launching praeco from an app](#launching-praeco-from-an-app). |
 | `--progress-file PATH` | With `--detach`: where the background process writes its JSON lines. Must not exist yet; created `0600` (exclusively, never through a symlink) in a directory that is yours and not writable by others. Default: a new private (`0700`) temporary directory; the path is in the `detached` event. |
 
@@ -574,12 +575,17 @@ progress file the same way. The library path needs no file.
 
 ## Windows
 
-praeco updates Windows apps that an [NSIS](https://nsis.sourceforge.io) installer put there for one
-user; Tauri and electron-builder make such installers.
+praeco updates Windows apps that an [NSIS](https://nsis.sourceforge.io) installer put there;
+Tauri and electron-builder make such installers.
 
 - **Detection.** The kind is `nsis` when an NSIS `uninstall.exe` (or `uninst.exe`) is beside the
-  executable and you can write to that folder. An app installed for all users needs administrator
-  rights, which praeco does not ask for: it is `unsupported`, and the reason says so.
+  executable. If you cannot write to that folder, the app was installed for all users.
+- **Administrator rights.** For an app installed for all users, or when the installer itself asks,
+  Windows shows its permission prompt, for the installer only: praeco and the restarted app run
+  without those rights. Refusing it ends in `auth_cancelled`, and the app is started again. The prompt
+  names the publisher only if the installer has a Windows code signature. The installer starts from
+  your own temporary folder, so, as with any installer you download, a hostile program already running
+  as you could try to interfere with it.
 - **Asset.** `*setup*.exe`, for this architecture (`x64` counts as x86_64).
 - **Order.** Windows does not let a running program's file be replaced, so the app quits before the
   install: download, check, ask the app to quit, run the installer, start the app. Until the download
@@ -589,8 +595,12 @@ user; Tauri and electron-builder make such installers.
   the app is in. From the last check until it has started, the file is held open so that nothing can
   change or replace it. An exit code other than 0 is a failure. An installer that stops halfway can
   leave a mix of old and new files; praeco has no rollback.
-- **Quitting** is what the close button does (`WM_CLOSE`). An app that hides in the tray instead does
-  not quit, and the update stops with `restart_failed`.
+- **Quitting.** First what the close button does (`WM_CLOSE`). An app that is still there after a third
+  of `--restart-timeout` (at most 5 seconds), because it went to the tray or was there already, is told
+  that an update needs it to close: `WM_QUERYENDSESSION` and `WM_ENDSESSION` with
+  `ENDSESSION_CLOSEAPP`, as Windows' own Restart Manager does. A tray app should quit on that last one.
+  If it answers no, or is still there at the end, the update stops with `restart_failed` and nothing is
+  installed. `--force-quit` ends it instead, which can lose unsaved work.
 - **praeco inside the app's folder** would be in the installer's way, so it copies itself to a
   temporary folder and goes on from there. Windows cannot hand over an exit code that way: the first
   praeco leaves with 0 at once, so **go by the last event**, not the exit code. Use `--detach`, or read
@@ -1131,7 +1141,7 @@ Privilege handling:
 
 ## Limitations
 
-- On Windows: only apps installed with NSIS for one user, and no `init`, `update-all` or terminal mode.
+- On Windows: only apps installed with NSIS, and no `init`, `update-all` or terminal mode.
 - The tarball install needs the archive to contain the app's executable under the same
   file name, and does not delete files that a newer version no longer ships.
 - The polkit-agent probe is a heuristic (see above); pkexec's exit codes catch what

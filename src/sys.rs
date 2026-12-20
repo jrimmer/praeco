@@ -111,14 +111,42 @@ mod imp {
         }
     }
 
-    /// Ask `pid` to quit. A process that is already gone is fine.
-    pub fn ask_to_quit(pid: u32) -> io::Result<()> {
-        use nix::{errno::Errno, sys::signal::{kill, Signal}, unistd::Pid};
+    fn send(pid: u32, signal: nix::sys::signal::Signal) -> io::Result<()> {
+        use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
         let raw = i32::try_from(pid).map_err(io::Error::other)?;
-        match kill(Pid::from_raw(raw), Signal::SIGTERM) {
+        match kill(Pid::from_raw(raw), signal) {
             Ok(()) | Err(Errno::ESRCH) => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Ask `pid` to quit. A process that is already gone is fine.
+    pub fn ask_to_quit(pid: u32) -> io::Result<()> {
+        send(pid, nix::sys::signal::Signal::SIGTERM)
+    }
+
+    /// There is no second way to ask: SIGTERM already means quit.
+    pub fn ask_for_update(_: u32) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// End `pid` without asking.
+    pub fn force_quit(pid: u32) -> io::Result<()> {
+        send(pid, nix::sys::signal::Signal::SIGKILL)
+    }
+
+    /// A program started with administrator rights. Windows only: on Linux the package
+    /// manager is run through pkexec or sudo.
+    pub struct Elevated(std::convert::Infallible);
+
+    impl Elevated {
+        pub fn wait(self) -> io::Result<Option<i32>> {
+            match self.0 {}
+        }
+    }
+
+    pub fn start_elevated(_: &Path, _: &std::ffi::OsStr) -> io::Result<Elevated> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -126,17 +154,25 @@ mod imp {
 mod imp {
     use std::fs::{File, Metadata, OpenOptions};
     use std::io;
-    use std::os::windows::io::AsRawHandle;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::os::windows::process::CommandExt;
     use std::path::Path;
     use std::process::Command;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, SetHandleInformation, ERROR_ACCESS_DENIED, HANDLE_FLAG_INHERIT, HWND, LPARAM, WAIT_TIMEOUT,
+        CloseHandle, GetLastError, SetHandleInformation, ERROR_ACCESS_DENIED, HANDLE_FLAG_INHERIT, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
+    use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, WaitForSingleObject, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, PROCESS_SYNCHRONIZE,
+        GetExitCodeProcess, OpenProcess, TerminateProcess, WaitForSingleObject, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, INFINITE,
+        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE};
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SendMessageTimeoutW, ENDSESSION_CLOSEAPP, SMTO_ABORTIFHUNG,
+        SW_SHOWNORMAL, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION,
+    };
 
     // The temporary folder is in the user's profile, which other users cannot read.
     pub(super) fn restrict(_: &mut tempfile::Builder) {}
@@ -210,28 +246,140 @@ mod imp {
         }
     }
 
-    /// Ask `pid` to quit, as its close button would: WM_CLOSE to its visible windows.
-    /// A process that is already gone is fine; one without a window cannot be asked.
-    pub fn ask_to_quit(pid: u32) -> io::Result<()> {
-        struct Ask {
+    /// The process's top-level windows, hidden ones too, and whether each is visible.
+    fn windows_of(pid: u32) -> Vec<(HWND, bool)> {
+        struct Found {
             pid: u32,
-            asked: bool,
+            windows: Vec<(HWND, bool)>,
         }
         unsafe extern "system" fn each(window: HWND, param: LPARAM) -> i32 {
-            // SAFETY: param is the Ask below, alive for the whole of EnumWindows, on this same thread.
+            // SAFETY: param is the Found below, alive for the whole of EnumWindows, on this same thread.
             unsafe {
-                let ask = &mut *(param as *mut Ask);
+                let found = &mut *(param as *mut Found);
                 let mut owner = 0u32;
                 GetWindowThreadProcessId(window, &mut owner);
-                if owner == ask.pid && IsWindowVisible(window) != 0 && PostMessageW(window, WM_CLOSE, 0, 0) != 0 {
-                    ask.asked = true;
+                if owner == found.pid {
+                    found.windows.push((window, IsWindowVisible(window) != 0));
                 }
             }
             1
         }
-        let mut ask = Ask { pid, asked: false };
+        let mut found = Found { pid, windows: Vec::new() };
         // SAFETY: the callback only runs during this call.
-        unsafe { EnumWindows(Some(each), &mut ask as *mut Ask as LPARAM) };
-        if ask.asked || !is_running(pid) { Ok(()) } else { Err(io::Error::other("it has no open window")) }
+        unsafe { EnumWindows(Some(each), &mut found as *mut Found as LPARAM) };
+        found.windows
+    }
+
+    /// Ask `pid` to quit, as its close button would: WM_CLOSE to its visible windows.
+    /// An app that hides in the tray takes that as "hide", and one that is hidden already
+    /// has nothing to close: `ask_for_update` is for those.
+    pub fn ask_to_quit(pid: u32) -> io::Result<()> {
+        for (window, _) in windows_of(pid).into_iter().filter(|w| w.1) {
+            // SAFETY: a message without pointers; a window that is gone only makes the call fail.
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+        }
+        Ok(())
+    }
+
+    /// Ask `pid` to quit because its files are about to be replaced. These are the messages
+    /// Windows' own Restart Manager sends for installers: first whether it may
+    /// (WM_QUERYENDSESSION), then that it should (WM_ENDSESSION), both with
+    /// ENDSESSION_CLOSEAPP. An app that says no is left alone, and the error says so.
+    pub fn ask_for_update(pid: u32) -> io::Result<()> {
+        const CLOSEAPP: LPARAM = ENDSESSION_CLOSEAPP as LPARAM;
+        const PATIENCE_MS: u32 = 5000;
+        // `None`: the window did not answer.
+        let send = |window: HWND, message: u32, yes: usize| {
+            let mut answer = 0usize;
+            // SAFETY: messages without pointers, and `answer` outlives the call.
+            let sent = unsafe { SendMessageTimeoutW(window, message, yes, CLOSEAPP, SMTO_ABORTIFHUNG, PATIENCE_MS, &mut answer) };
+            (sent != 0).then_some(answer)
+        };
+        let windows = windows_of(pid);
+        let mut asked = Vec::new();
+        let mut refused = false;
+        for (window, _) in windows {
+            asked.push(window);
+            if send(window, WM_QUERYENDSESSION, 0) == Some(0) {
+                refused = true;
+                break;
+            }
+        }
+        // Everyone who was asked hears how it ended.
+        for window in &asked {
+            send(*window, WM_ENDSESSION, usize::from(!refused));
+        }
+        if refused {
+            return Err(io::Error::other("it answered that it cannot close now"));
+        }
+        if asked.is_empty() && is_running(pid) {
+            return Err(io::Error::other("it has no window to ask"));
+        }
+        Ok(())
+    }
+
+    /// End `pid` without asking.
+    pub fn force_quit(pid: u32) -> io::Result<()> {
+        // SAFETY: the handle is checked, used for this one call, and closed.
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if h.is_null() {
+                return if is_running(pid) { Err(io::Error::last_os_error()) } else { Ok(()) };
+            }
+            let ended = TerminateProcess(h, 1) != 0;
+            let e = io::Error::last_os_error();
+            CloseHandle(h);
+            if ended || !is_running(pid) { Ok(()) } else { Err(e) }
+        }
+    }
+
+    /// A program started with administrator rights.
+    pub struct Elevated(OwnedHandle);
+
+    impl Elevated {
+        /// Wait for it to end; returns its exit code.
+        pub fn wait(self) -> io::Result<Option<i32>> {
+            let h = self.0.as_raw_handle();
+            let mut code = 0u32;
+            // SAFETY: the handle is open for as long as self is, and `code` outlives the call.
+            unsafe {
+                if WaitForSingleObject(h, INFINITE) != WAIT_OBJECT_0 || GetExitCodeProcess(h, &mut code) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(Some(code as i32))
+        }
+    }
+
+    /// Start `file` with administrator rights, through Windows' permission prompt. Returns
+    /// once the user has answered it. `parameters` is the command line after the program.
+    pub fn start_elevated(file: &Path, parameters: &OsStr) -> io::Result<Elevated> {
+        let wide = |s: &OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
+        let (verb, file, parameters) = (wide("runas".as_ref()), wide(file.as_os_str()), wide(parameters));
+        // SAFETY: the strings and the struct outlive the call. COM is set up for this thread as
+        // ShellExecuteEx asks, and taken down only if that call set it up. The returned process
+        // handle is ours to own.
+        unsafe {
+            let com = CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) >= 0;
+            let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+            info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+            info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+            info.lpVerb = verb.as_ptr();
+            info.lpFile = file.as_ptr();
+            info.lpParameters = parameters.as_ptr();
+            info.nShow = SW_SHOWNORMAL;
+            let started = ShellExecuteExW(&mut info) != 0;
+            let e = io::Error::last_os_error();
+            if com {
+                CoUninitialize();
+            }
+            if !started {
+                return Err(e);
+            }
+            if info.hProcess.is_null() {
+                return Err(io::Error::other("Windows did not say which program it started"));
+            }
+            Ok(Elevated(OwnedHandle::from_raw_handle(info.hProcess)))
+        }
     }
 }

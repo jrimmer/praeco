@@ -35,11 +35,13 @@ pub struct RestartSpec {
     pub argv: Vec<OsString>,
     /// How long to wait for the app to exit after being asked to.
     pub timeout: Duration,
+    /// End the app when it has not quit in that time. It can lose unsaved work.
+    pub force: bool,
 }
 
 impl RestartSpec {
     pub fn new(pid: Option<u32>, argv: Vec<OsString>) -> RestartSpec {
-        RestartSpec { pid, argv, timeout: Duration::from_secs(30) }
+        RestartSpec { pid, argv, timeout: Duration::from_secs(30), force: false }
     }
 }
 
@@ -103,14 +105,40 @@ pub fn quit(spec: &RestartSpec, state: &str, emit: &mut dyn FnMut(&Event)) -> Re
     }
     emit(&Event::Restarting { message: "Closing the app so the new version can start...".into() });
     sys::ask_to_quit(pid).map_err(|e| fail(format!("Could not ask the app to quit: {e}. {state}")))?;
-    let deadline = Instant::now() + spec.timeout;
-    while is_running(pid) {
-        if Instant::now() >= deadline {
-            return Err(fail(format!("The app did not close within {} seconds. {state}", spec.timeout.as_secs())));
+    let gone_by = |deadline: Instant| {
+        while is_running(pid) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        true
+    };
+    let started = Instant::now();
+    let mut why = format!("The app did not close within {} seconds", spec.timeout.as_secs());
+    // Windows: an app that went to the tray instead is told that this is for an update.
+    if cfg!(windows) {
+        if gone_by(started + (spec.timeout / 3).min(Duration::from_secs(5))) {
+            return Ok(());
+        }
+        match sys::ask_for_update(pid) {
+            Ok(()) => {}
+            // No use waiting for an app that said no, or that cannot be asked.
+            Err(_) if !is_running(pid) => return Ok(()),
+            Err(e) if !spec.force => return Err(fail(format!("The app did not close: {e}. {state}"))),
+            Err(e) => why = format!("The app did not close: {e}"),
+        }
     }
-    Ok(())
+    if gone_by(started + spec.timeout) {
+        return Ok(());
+    }
+    if spec.force {
+        sys::force_quit(pid).map_err(|e| fail(format!("{why}, and it could not be ended: {e}. {state}")))?;
+        if gone_by(Instant::now() + Duration::from_secs(5)) {
+            return Ok(());
+        }
+    }
+    Err(fail(format!("{why}. {state}")))
 }
 
 /// Start the app again.

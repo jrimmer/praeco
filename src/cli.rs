@@ -73,6 +73,7 @@ install OPTIONS
   --require-signed         refuse a release without a packslip signature
   --installer-arg ARG      Windows: run the installer with this instead of /S (repeatable)
   --restart-timeout SECS   how long to wait for the app to quit (default 30)
+  --force-quit             end an app that has not quit by then; it can lose unsaved work
   --detach                 continue in a background process in its own session and return at
                            once; progress goes to --progress-file as JSON lines (see README)
   --progress-file PATH     with --detach: where to write the events. Must not exist; created
@@ -133,6 +134,7 @@ struct Args {
     restart: bool,
     restart_argv: Vec<OsString>,
     restart_timeout: Option<u64>,
+    force_quit: bool,
     events_file: Option<PathBuf>,
     appimage: Option<PathBuf>,
     appdir: Option<PathBuf>,
@@ -200,6 +202,7 @@ fn parse(args: Vec<OsString>) -> Result<Args> {
                     _ => return Err(usage("--restart must be followed by -- and the command that starts the app")),
                 }
             }
+            "--force-quit" => a.force_quit = true,
             "--detach" => a.detach = true,
             "--progress-file" => a.progress_file = Some(PathBuf::from(value(&mut it)?)),
             "--events-file" => a.events_file = Some(PathBuf::from(value(&mut it)?)),
@@ -382,6 +385,7 @@ fn cmd_install(a: &Args) -> Result<()> {
             if let Some(t) = a.restart_timeout {
                 spec.timeout = Duration::from_secs(t);
             }
+            spec.force = a.force_quit;
             Some(spec)
         }
         (false, Some(_)) => return Err(usage("--restart-pid needs --restart -- COMMAND")),

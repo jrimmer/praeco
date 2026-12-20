@@ -2,15 +2,17 @@
 
 ## Unreleased
 
-- Windows: apps put there by an NSIS installer for one user (Tauri and electron-builder
-  make such installers) can be checked for and updated, with the CLI or the library.
+- Windows: apps put there by an NSIS installer (Tauri and electron-builder make such
+  installers), for one user or for all, can be checked for and updated, with the CLI or the library.
   praeco checks the download while the app runs, then closes the app, runs the installer
-  silently in the same folder and starts the app again. See Windows in the README.
+  silently in the same folder and starts the app again. An install for all users goes
+  through Windows' permission prompt. See Windows in the README.
 - `hand_over` for Windows apps that link praeco and update themselves.
+- `--force-quit` (`RestartSpec::force`) ends an app that does not quit when asked.
 - `--publisher-key` (`InstallOptions::publisher_key`) also requires a signature by the
   publisher's own minisign key, which must name the version.
 - `--require-signed` refuses a release without a packslip signature, also the first time.
-- `InstallKind`, `InstallOptions` and `Env` have new variants and fields, which matters to
+- `InstallKind`, `InstallOptions`, `RestartSpec`, `Detection` and `Env` have new variants and fields, which matters to
   code that matches on or builds them in full. `restart::make_session_leader` is now
   `sys::detach`.
 

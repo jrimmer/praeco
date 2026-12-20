@@ -180,19 +180,22 @@ pub struct Detection {
     pub detail: Option<String>,
     /// Plain-language explanation, for both outcomes.
     pub reason: String,
+    /// Windows: installed for all users, so the installer needs administrator rights.
+    pub all_users: bool,
 }
 
-/// On Windows: an NSIS installer, for this user, or nothing praeco can update.
+/// On Windows: an NSIS installer, for this user or for all, or nothing praeco can update.
 fn detect_windows(exe: &Path) -> Detection {
-    let found = |kind, detail, reason| Detection { kind, target: exe.to_path_buf(), detail, reason };
+    let found = |kind, detail, reason, all_users| Detection { kind, target: exe.to_path_buf(), detail, reason, all_users };
     match installer::uninstaller(exe) {
-        Some(u) if installer::folder_is_ours(exe) => found(Some(InstallKind::Nsis), Some(u.display().to_string()), "Installed with a Windows installer".into()),
-        Some(_) => found(
-            None,
-            None,
-            format!("{} was installed for all users, which needs administrator rights to update. Download the new version's installer and run it yourself.", exe.display()),
+        Some(u) if installer::folder_is_ours(exe) => found(Some(InstallKind::Nsis), Some(u.display().to_string()), "Installed with a Windows installer".into(), false),
+        Some(u) => found(
+            Some(InstallKind::Nsis),
+            Some(u.display().to_string()),
+            "Installed with a Windows installer for all users; updating it asks for administrator permission".into(),
+            true,
         ),
-        None => found(None, None, format!("{} was not put there by an installer praeco knows. Update it the way you installed it.", exe.display())),
+        None => found(None, None, format!("{} was not put there by an installer praeco knows. Update it the way you installed it.", exe.display()), false),
     }
 }
 
@@ -212,6 +215,7 @@ pub fn detect(env: &Env, exe: &Path) -> Detection {
                 target: img.clone(),
                 detail: None,
                 reason: format!("Running from the AppImage {}", img.display()),
+            all_users: false,
             };
         }
     }
@@ -231,6 +235,7 @@ pub fn detect(env: &Env, exe: &Path) -> Detection {
                     target: exe.to_path_buf(),
                     reason: format!("Installed as a {what}"),
                     detail: Some(detail).filter(|d| !d.is_empty()),
+                    all_users: false,
                 };
             }
         }
@@ -244,6 +249,7 @@ pub fn detect(env: &Env, exe: &Path) -> Detection {
                 target: real.to_path_buf(),
                 detail: None,
                 reason: format!("Unpacked from a tarball under {}", home.display()),
+            all_users: false,
             };
         }
     }
@@ -256,6 +262,7 @@ pub fn detect(env: &Env, exe: &Path) -> Detection {
             "{} is not owned by a package, is not an AppImage and is not under your home folder, so it looks like a source build. Update it the way you built it.",
             exe.display()
         ),
+        all_users: false,
     }
 }
 
