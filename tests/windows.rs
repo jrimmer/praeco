@@ -98,6 +98,8 @@ impl Rig {
             .collect()
     }
 
+    // The app is meant to outlive this handle, and Windows keeps no zombies.
+    #[allow(clippy::zombie_processes)]
     fn start_app(&self) -> u32 {
         Command::new(self.exe()).spawn().unwrap();
         wait("the app to start", || self.starts().last().map(|s| s.1))
