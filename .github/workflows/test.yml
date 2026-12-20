@@ -1,0 +1,34 @@
+# Tests on Linux and Windows. The Windows tests install and update a real app.
+name: Test
+
+on:
+  push:
+    branches: [main, windows]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Get makensis
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe')) { choco install nsis -y --no-progress }
+          & 'C:\Program Files (x86)\NSIS\makensis.exe' /VERSION
+      - run: cargo test --locked --no-fail-fast
+      - run: cargo clippy --locked --all-targets -- -D warnings -A clippy::collapsible_if
+      - run: cargo check --locked --no-default-features

@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fmt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use crate::{installer, sys};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -16,11 +16,13 @@ pub enum InstallKind {
     Rpm,
     AppImage,
     Tarball,
+    /// A Windows app put there by an NSIS installer.
+    Nsis,
 }
 
 impl InstallKind {
-    pub const ALL: [InstallKind; 5] =
-        [InstallKind::Pacman, InstallKind::Deb, InstallKind::Rpm, InstallKind::AppImage, InstallKind::Tarball];
+    pub const ALL: [InstallKind; 6] =
+        [InstallKind::Pacman, InstallKind::Deb, InstallKind::Rpm, InstallKind::AppImage, InstallKind::Tarball, InstallKind::Nsis];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -29,11 +31,17 @@ impl InstallKind {
             InstallKind::Rpm => "rpm",
             InstallKind::AppImage => "appimage",
             InstallKind::Tarball => "tarball",
+            InstallKind::Nsis => "nsis",
         }
     }
 
     pub fn parse(s: &str) -> Option<InstallKind> {
         InstallKind::ALL.into_iter().find(|k| k.as_str() == s.to_ascii_lowercase())
+    }
+
+    /// The app must quit before its files can be replaced (Windows).
+    pub fn quits_first(self) -> bool {
+        self == InstallKind::Nsis
     }
 
     /// Package kinds need administrator rights; AppImage and tarball do not.
@@ -72,7 +80,7 @@ pub struct Env {
     /// `APPDIR`: where an AppImage is mounted.
     pub appdir: Option<PathBuf>,
     pub home: Option<PathBuf>,
-    /// `XDG_CONFIG_HOME`, when set to an absolute path.
+    /// `XDG_CONFIG_HOME` (`APPDATA` on Windows), when set to an absolute path.
     pub config_home: Option<PathBuf>,
     pub euid: u32,
     /// A graphical session is present (`WAYLAND_DISPLAY` or `DISPLAY` set).
@@ -83,6 +91,8 @@ pub struct Env {
     pub terminal: Option<String>,
     /// Machine architecture as Rust names it (`x86_64`, `aarch64`).
     pub arch: String,
+    /// Detect and install the Windows way.
+    pub windows: bool,
 }
 
 fn nonempty(v: Option<OsString>) -> Option<OsString> {
@@ -109,13 +119,14 @@ impl Env {
             path: var("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
             appimage: var("APPIMAGE").map(PathBuf::from),
             appdir: var("APPDIR").map(PathBuf::from),
-            home: var("HOME").map(PathBuf::from),
-            config_home: var("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()),
-            euid: nix::unistd::geteuid().as_raw(),
+            home: var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from),
+            config_home: var(if cfg!(windows) { "APPDATA" } else { "XDG_CONFIG_HOME" }).map(PathBuf::from).filter(|p| p.is_absolute()),
+            euid: sys::euid(),
             graphical: var("WAYLAND_DISPLAY").is_some() || var("DISPLAY").is_some(),
             proc_root: PathBuf::from("/proc"),
             terminal: var("TERMINAL").map(|s| s.to_string_lossy().into_owned()),
             arch: std::env::consts::ARCH.to_string(),
+            windows: cfg!(windows),
         }
     }
 
@@ -125,7 +136,7 @@ impl Env {
         std::env::split_paths(&self.path)
             .filter(|d| d.is_absolute())
             .map(|d| d.join(prog))
-            .find(|p| std::fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false))
+            .find(|p| std::fs::metadata(p).map(|m| m.is_file() && sys::is_executable(&m)).unwrap_or(false))
     }
 
     /// Resolve a privileged program (pkexec, sudo, a package manager) from the
@@ -134,8 +145,7 @@ impl Env {
     pub fn which_trusted(&self, prog: &str) -> Option<PathBuf> {
         self.trusted_dirs.iter().filter(|d| d.is_absolute()).map(|d| d.join(prog)).find(|p| {
             let Ok(m) = std::fs::metadata(p) else { return false };
-            let mode = m.permissions().mode();
-            m.is_file() && mode & 0o111 != 0 && mode & 0o022 == 0 && (!self.check_ownership || m.uid() == 0)
+            m.is_file() && sys::is_executable(&m) && !sys::others_can_write(&m) && (!self.check_ownership || sys::owned_by(&m, 0))
         })
     }
 
@@ -172,9 +182,26 @@ pub struct Detection {
     pub reason: String,
 }
 
-/// Decide how the app at `exe` was installed. Order: AppImage, pacman, dpkg,
+/// On Windows: an NSIS installer, for this user, or nothing praeco can update.
+fn detect_windows(exe: &Path) -> Detection {
+    let found = |kind, detail, reason| Detection { kind, target: exe.to_path_buf(), detail, reason };
+    match installer::uninstaller(exe) {
+        Some(u) if installer::folder_is_ours(exe) => found(Some(InstallKind::Nsis), Some(u.display().to_string()), "Installed with a Windows installer".into()),
+        Some(_) => found(
+            None,
+            None,
+            format!("{} was installed for all users, which needs administrator rights to update. Download the new version's installer and run it yourself.", exe.display()),
+        ),
+        None => found(None, None, format!("{} was not put there by an installer praeco knows. Update it the way you installed it.", exe.display())),
+    }
+}
+
+/// Decide how the app at `exe` was installed. On Windows, see `detect_windows`. Elsewhere, in order: AppImage, pacman, dpkg,
 /// rpm, tarball under the user's home, otherwise unsupported.
 pub fn detect(env: &Env, exe: &Path) -> Detection {
+    if env.windows {
+        return detect_windows(exe);
+    }
     if let Some(img) = &env.appimage {
         // APPDIR must be known and contain the executable: a stray APPIMAGE
         // variable alone says nothing about *this* app.

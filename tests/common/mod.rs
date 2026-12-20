@@ -9,8 +9,9 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -175,10 +176,14 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(unix)]
 pub fn write_exec(path: &Path, script: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, script).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     wait_until_not_open_for_writing(path);
 }
 
@@ -186,6 +191,7 @@ pub fn write_exec(path: &Path, script: &str) {
 /// open for writing, the child inherits that handle until it execs, and exec-ing the file
 /// meanwhile fails with "Text file busy". Our own handle is closed by now, so wait for any
 /// such stray one: a read lease can only be taken when nobody has the file open for writing.
+#[cfg(unix)]
 fn wait_until_not_open_for_writing(path: &Path) {
     use std::os::fd::AsRawFd;
     let Ok(file) = std::fs::File::open(path) else { return };
@@ -206,6 +212,7 @@ fn wait_until_not_open_for_writing(path: &Path) {
 
 /// A shim for a tool: logs its argv to `<dir>/<name>.log`, prints a line
 /// resembling a package query, and exits with `code`.
+#[cfg(unix)]
 pub fn shim(dir: &Path, name: &str, code: i32) -> PathBuf {
     let p = dir.join(name);
     write_exec(&p, &format!("#!/bin/sh\necho \"$@\" >> '{}/{name}.log'\necho \"{name}: owned by myapp\"\nexit {code}\n", dir.display()));
@@ -214,6 +221,7 @@ pub fn shim(dir: &Path, name: &str, code: i32) -> PathBuf {
 
 /// An escalation command that records its argv (one per line) in `rec` and a
 /// copy of its last argument in `rec.file`, then exits with `code`.
+#[cfg(unix)]
 pub fn escalator(dir: &Path, name: &str, rec: &Path, code: i32, stderr: &str) -> PathBuf {
     let p = dir.join(name);
     write_exec(
@@ -245,6 +253,7 @@ pub fn env_with(path_dir: &Path, home: &Path) -> Env {
         proc_root: path_dir.join("no-proc"),
         terminal: None,
         arch: "x86_64".into(),
+        windows: false,
     }
 }
 

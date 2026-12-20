@@ -20,6 +20,7 @@ impl Default for AssetPatterns {
         map.insert(InstallKind::Rpm, vec!["*.rpm".to_string()]);
         map.insert(InstallKind::AppImage, vec!["*.AppImage".to_string()]);
         map.insert(InstallKind::Tarball, vec!["*.tar.gz".to_string()]);
+        map.insert(InstallKind::Nsis, vec!["*setup*.exe".to_string()]);
         AssetPatterns { map }
     }
 }
@@ -34,7 +35,7 @@ impl AssetPatterns {
     /// Several overrides for the same kind accumulate.
     pub fn apply_override(&mut self, spec: &str, seen: &mut Vec<InstallKind>) -> Result<(), String> {
         let (k, g) = spec.split_once('=').ok_or_else(|| format!("'{spec}' should look like pacman=GLOB"))?;
-        let kind = InstallKind::parse(k).ok_or_else(|| format!("'{k}' is not an install kind (pacman, deb, rpm, appimage, tarball)"))?;
+        let kind = InstallKind::parse(k).ok_or_else(|| format!("'{k}' is not an install kind (pacman, deb, rpm, appimage, tarball, nsis)"))?;
         if g.is_empty() {
             return Err(format!("'{spec}' has an empty pattern"));
         }
@@ -53,7 +54,7 @@ impl AssetPatterns {
 
 /// Architecture families and the spellings releases use for them.
 const FAMILIES: [(&str, &[&str]); 6] = [
-    ("x86_64", &["x86_64", "amd64"]),
+    ("x86_64", &["x86_64", "amd64", "x64"]),
     ("aarch64", &["aarch64", "arm64"]),
     ("arm", &["armv7", "armhf", "armv6"]),
     ("x86", &["i686", "i386"]),

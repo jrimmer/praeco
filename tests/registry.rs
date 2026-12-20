@@ -1,3 +1,4 @@
+#![cfg(unix)]
 mod common;
 use common::*;
 use praeco::hook::{ensure_omarchy_hook, is_omarchy, remove_omarchy_hook, HookOutcome, RemoveOutcome};

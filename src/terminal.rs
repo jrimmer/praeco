@@ -13,7 +13,7 @@ use crate::progress::Event;
 use crate::restart::is_running;
 use crate::source::Host;
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt as _;
+use crate::sys;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -112,6 +112,12 @@ pub fn worker_args(opts: &InstallOptions, events_file: &std::path::Path) -> Vec<
     if opts.include_prereleases {
         a.push("--prereleases".into());
     }
+    if let Some(k) = &opts.publisher_key {
+        a.extend(["--publisher-key".into(), k.text().into()]);
+    }
+    if opts.require_signed {
+        a.push("--require-signed".into());
+    }
     if let Some(p) = &opts.env.appimage {
         a.extend(["--appimage".into(), p.clone().into()]);
     }
@@ -167,7 +173,7 @@ pub fn install_via_terminal(opts: &InstallOptions, emit: &mut dyn FnMut(&Event))
         Error::new(ErrorCode::InstallFailed, "No terminal program was found. Set the TERMINAL environment variable to your terminal, or install with your package manager.")
     })?;
     let me = std::env::current_exe().map_err(|e| Error::new(ErrorCode::Io, format!("Cannot locate praeco itself: {e}")))?;
-    let dir = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).prefix("praeco-term-").tempdir()?;
+    let dir = sys::private_dir("praeco-term-", None)?;
     let events = dir.path().join("events.jsonl");
     std::fs::File::create(&events)?;
 
@@ -228,7 +234,7 @@ pub fn install_via_terminal(opts: &InstallOptions, emit: &mut dyn FnMut(&Event))
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::source::Source;

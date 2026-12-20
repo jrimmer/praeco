@@ -13,19 +13,20 @@ use crate::notes::DEFAULT_MARKER;
 use crate::progress::Event;
 use crate::registry;
 use crate::restart::RestartSpec;
+use crate::key::Key;
 use crate::source::Source;
+use crate::sys;
 use crate::update;
 use crate::updateall;
 use serde::Serialize;
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt as _;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 pub const HELP: &str = "\
-praeco - update checks and in-place updates for Linux desktop apps
+praeco - update checks and in-place updates for Linux and Windows desktop apps
 
 USAGE
   praeco check   SOURCE --current VERSION [--marker TEXT] [--prereleases] [--exe PATH] [--json]
@@ -65,8 +66,12 @@ install OPTIONS
   --version VERSION        the version to install
   --exe PATH               the running app's executable
   --mode dialog|terminal   dialog (default): pkexec permission prompt; terminal: open a terminal, use sudo
-  --restart-pid PID        quit this process (SIGTERM) and wait for it before relaunching
+  --restart-pid PID        ask this process to quit and wait for it before relaunching
   --restart -- CMD ARGS... command line that starts the new version (must be last)
+  --publisher-key KEY      the publisher's minisign public key: the release must also carry a
+                           signature of the file by this key, naming the version
+  --require-signed         refuse a release without a packslip signature
+  --installer-arg ARG      Windows: run the installer with this instead of /S (repeatable)
   --restart-timeout SECS   how long to wait for the app to quit (default 30)
   --detach                 continue in a background process in its own session and return at
                            once; progress goes to --progress-file as JSON lines (see README)
@@ -74,7 +79,7 @@ install OPTIONS
                            0600 in a directory only you can write to. Default: a new private
                            temporary directory (its path is printed in the `detached` event).
 
-init OPTIONS
+init OPTIONS (Linux)
   --name NAME              the app's registry name (letters, digits, . _ -)
   --exe PATH               the app's executable; or --appimage PATH for the .AppImage file
                            (default: $APPIMAGE when set)
@@ -91,7 +96,7 @@ init OPTIONS
   --remove                 take the app back out: delete its registration and, when no app is
                            left, the system hook praeco added
 
-update-all OPTIONS
+update-all OPTIONS (Linux)
   --mode auto|inline|dialog|terminal
                            how to get administrator rights; auto (default): sudo in this
                            terminal if there is one, else the permission prompt, else a
@@ -135,6 +140,9 @@ struct Args {
     version_args: Vec<String>,
     hook: Option<String>,
     remove: bool,
+    publisher_key: Option<String>,
+    require_signed: bool,
+    installer_args: Vec<OsString>,
     update_cmd: Vec<OsString>,
     needs_terminal: bool,
 }
@@ -200,6 +208,9 @@ fn parse(args: Vec<OsString>) -> Result<Args> {
             "--name" => a.name = Some(text(value(&mut it)?)),
             "--version-arg" => a.version_args.push(text(value(&mut it)?)),
             "--hook" => a.hook = Some(text(value(&mut it)?)),
+            "--publisher-key" => a.publisher_key = Some(text(value(&mut it)?)),
+            "--require-signed" => a.require_signed = true,
+            "--installer-arg" => a.installer_args.push(value(&mut it)?),
             "--remove" => a.remove = true,
             "--needs-terminal" => a.needs_terminal = true,
             "--update-cmd" => match it.next() {
@@ -331,15 +342,6 @@ fn cmd_detect(a: &Args) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn ignore_hangup() {
-    use nix::sys::signal::{signal, SigHandler, Signal};
-    // SAFETY: installing SIG_IGN is async-signal-safe and touches no Rust state.
-    unsafe {
-        let _ = signal(Signal::SIGHUP, SigHandler::SigIgn);
-    }
-}
-
 fn install_options(a: &Args, mode: Mode, in_terminal: bool) -> Result<InstallOptions> {
     let mut o = InstallOptions::new(a.source()?, a.need(&a.version, "--version")?, a.need(&a.exe, "--exe")?);
     o.mode = mode;
@@ -349,6 +351,11 @@ fn install_options(a: &Args, mode: Mode, in_terminal: bool) -> Result<InstallOpt
     o.token = a.token();
     o.env = a.env();
     o.escalation = escalation_override();
+    o.publisher_key = a.publisher_key.as_deref().map(Key::parse).transpose()?;
+    o.require_signed = a.require_signed;
+    if !a.installer_args.is_empty() {
+        o.installer_args = a.installer_args.clone();
+    }
     Ok(o)
 }
 
@@ -363,7 +370,9 @@ fn cmd_install(a: &Args) -> Result<()> {
     if a.detach {
         return cmd_detach(a);
     }
-    relocate_out_of_appimage(a)?;
+    if relocate(a)? {
+        return Ok(());
+    }
     let restart = match (a.restart, a.restart_pid) {
         (true, pid) => {
             if a.restart_argv.is_empty() {
@@ -378,7 +387,7 @@ fn cmd_install(a: &Args) -> Result<()> {
         (false, Some(_)) => return Err(usage("--restart-pid needs --restart -- COMMAND")),
         (false, None) => None,
     };
-    ignore_hangup();
+    sys::ignore_hangup();
     let mut emit = |e: &Event| out_line(&e.to_line());
     let result = match update::run(&opts, restart.as_ref(), &mut emit) {
         Ok(()) => Ok(()),
@@ -567,7 +576,7 @@ fn cmd_update_all(a: &Args) -> Result<bool> {
         println!("No apps are registered with praeco.");
     }
     let opts = updateall::Options { mode, stdin_is_tty: std::io::IsTerminal::is_terminal(&std::io::stdin()), env, token: a.token(), escalation: escalation_override() };
-    ignore_hangup();
+    sys::ignore_hangup();
     let json = a.json;
     let results = updateall::run(&reg, &opts, &mut |line| {
         if !json {
@@ -592,37 +601,64 @@ pub fn in_appimage_mount(exe: &std::path::Path, appdir: Option<&std::path::Path>
     exe.to_string_lossy().starts_with("/tmp/.mount_") || appdir.is_some_and(|d| mount_like(d) && exe.starts_with(d))
 }
 
-/// When praeco itself lives inside the app's AppImage mount and will outlive the
-/// app (a restart or a detached run), copy it to a private temp directory and
-/// continue from the copy. Replaces the process on success.
-fn relocate_out_of_appimage(a: &Args) -> Result<()> {
-    if !(a.restart || a.detach) {
-        return Ok(());
+/// Will praeco's own file be in the way? Inside an AppImage mount it disappears when
+/// the app quits; in a Windows app's folder the installer has to replace it.
+fn must_relocate(a: &Args, exe: &std::path::Path) -> bool {
+    if cfg!(windows) {
+        let folder = |p: &std::path::Path| std::fs::canonicalize(p).ok().and_then(|p| p.parent().map(PathBuf::from));
+        return a.exe.as_deref().and_then(folder).zip(std::fs::canonicalize(exe).ok()).is_some_and(|(app, me)| me.starts_with(app));
     }
+    (a.restart || a.detach) && in_appimage_mount(exe, a.env().appdir.as_deref())
+}
+
+/// When praeco's own file would be in the way, copy it to a private temp directory and
+/// continue from the copy. On Linux the copy replaces this process. Windows cannot do
+/// that: the copy takes over the output, and `true` means this process is to leave.
+fn relocate(a: &Args) -> Result<bool> {
     // At most once: the copy carries this marker and never relocates again.
     if std::env::var_os("PRAECO_SELF_COPY_DIR").is_some() {
-        return Ok(());
+        return Ok(false);
     }
     let exe = std::env::current_exe()?;
-    if !in_appimage_mount(&exe, a.env().appdir.as_deref()) {
-        return Ok(());
+    if !must_relocate(a, &exe) {
+        return Ok(false);
     }
-    let dir = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).prefix("praeco-self-").tempdir()?.keep();
-    let copy = dir.join("praeco");
+    remove_old_copies();
+    let dir = sys::private_dir("praeco-self-", None)?.keep();
+    let copy = dir.join(if cfg!(windows) { "praeco.exe" } else { "praeco" });
     let fail = |e: std::io::Error| {
         let _ = std::fs::remove_dir_all(&dir);
-        Error::new(ErrorCode::Io, format!("praeco runs from inside the AppImage, which disappears when the app quits, and could not copy itself out: {e}"))
+        Error::new(ErrorCode::Io, format!("praeco runs from inside the app, whose files are about to go, and could not copy itself out: {e}"))
     };
     std::fs::copy(&exe, &copy).map_err(fail)?;
-    {
-        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o700)).map_err(fail)?;
-    }
-    use std::os::unix::process::CommandExt;
     let mut cmd = Command::new(&copy);
     cmd.args(&a.raw).env("PRAECO_SELF_COPY_DIR", &dir);
-    crate::restart::clean_search_paths(&mut cmd);
-    let err = cmd.exec();
-    Err(fail(err))
+    #[cfg(unix)]
+    {
+        use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o700)).map_err(fail)?;
+        crate::restart::clean_search_paths(&mut cmd);
+        Err(fail(cmd.exec()))
+    }
+    #[cfg(not(unix))]
+    {
+        cmd.spawn().map_err(fail)?;
+        Ok(true)
+    }
+}
+
+/// On Windows a running program cannot delete itself, so each update clears the copies
+/// earlier ones left. One still in use cannot be deleted, and stays.
+fn remove_old_copies() {
+    if !cfg!(windows) {
+        return;
+    }
+    for e in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > Duration::from_secs(3600));
+        if old && e.file_name().to_string_lossy().starts_with("praeco-self-") && std::fs::remove_file(e.path().join("praeco.exe")).is_ok() {
+            let _ = std::fs::remove_dir(e.path());
+        }
+    }
 }
 
 /// The relocated copy deletes itself (its private directory) when it is done.
@@ -638,28 +674,24 @@ fn remove_self_copy() {
 /// `--detach`: create the progress file, start praeco again in a new session
 /// writing its events there, report the path, and return at once.
 fn cmd_detach(a: &Args) -> Result<()> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     // Relocate first (this replaces the process), so a default progress
     // directory is created exactly once, by the process that keeps it.
-    relocate_out_of_appimage(a)?;
+    if relocate(a)? {
+        return Ok(());
+    }
     let path = match &a.progress_file {
         Some(p) => std::path::absolute(p)?,
-        None => tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).prefix("praeco-progress-").tempdir()?.keep().join("progress.jsonl"),
+        None => sys::private_dir("praeco-progress-", None)?.keep().join("progress.jsonl"),
     };
     let parent = path.parent().ok_or_else(|| usage("--progress-file needs a file name"))?;
     let meta = std::fs::metadata(parent).map_err(|e| usage(format!("The folder for --progress-file ({}) is not usable: {e}", parent.display())))?;
-    if !meta.is_dir() || meta.uid() != nix::unistd::geteuid().as_raw() || meta.permissions().mode() & 0o022 != 0 {
+    if !meta.is_dir() || !sys::owned_by(&meta, sys::euid()) || sys::others_can_write(&meta) {
         return Err(usage(format!(
             "The folder for --progress-file ({}) must be yours and not writable by anyone else",
             parent.display()
         )));
     }
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| usage(format!("Could not create the progress file {}: {e} (it must not exist yet)", path.display())))?;
+    let file = sys::create_private(&path).map_err(|e| usage(format!("Could not create the progress file {}: {e} (it must not exist yet)", path.display())))?;
 
     // The child gets the same arguments minus --detach and --progress-file.
     let mut child_args: Vec<OsString> = Vec::new();
@@ -681,7 +713,7 @@ fn cmd_detach(a: &Args) -> Result<()> {
     }
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.args(child_args).stdin(Stdio::null()).stdout(Stdio::from(file)).stderr(Stdio::null());
-    crate::restart::make_session_leader(&mut cmd);
+    sys::detach(&mut cmd);
     // A child that fails early writes its own error event into the file.
     cmd.spawn().map_err(|e| Error::new(ErrorCode::Io, format!("Could not start the background update: {e}")))?;
     out_line(&Event::Detached { progress_file: path.display().to_string() }.to_line());
@@ -692,7 +724,7 @@ fn cmd_detach(a: &Args) -> Result<()> {
 fn cmd_install_in_terminal(a: &Args) -> Result<()> {
     let events_path = a.need(&a.events_file, "--events-file")?;
     let opts = install_options(a, Mode::Terminal, true)?;
-    ignore_hangup();
+    sys::ignore_hangup();
     let mut events = std::fs::OpenOptions::new().append(true).create(true).open(&events_path)?;
     let mut record = |e: &Event| {
         let _ = writeln!(events, "{}", e.to_line());
@@ -748,6 +780,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         "check" => cmd_check(&a),
         "install" => cmd_install(&a),
         "detect" => cmd_detect(&a),
+        "init" | "update-all" if cfg!(windows) => Err(usage(format!("praeco {} is not available on Windows", a.command))),
         "init" => cmd_init(&a),
         "update-all" => cmd_update_all(&a).and_then(|all_ok| {
             if all_ok {

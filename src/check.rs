@@ -63,12 +63,13 @@ pub struct CheckResult {
     pub releases: Vec<ReleaseInfo>,
 }
 
-/// `$XDG_CACHE_HOME/praeco`, else `~/.cache/praeco`.
+/// `$XDG_CACHE_HOME/praeco`, else `~/.cache/praeco`; on Windows `%LOCALAPPDATA%\praeco\cache`.
 pub fn default_cache_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".cache")))?;
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(windows) {
+        return Some(var("LOCALAPPDATA")?.join("praeco").join("cache"));
+    }
+    let base = var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|h| h.join(".cache")))?;
     Some(base.join("praeco"))
 }
 

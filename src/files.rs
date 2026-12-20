@@ -4,7 +4,7 @@
 use crate::error::{Error, ErrorCode, Result};
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use crate::sys;
 use std::path::{Component, Path, PathBuf};
 
 fn fail(msg: impl Into<String>) -> Error {
@@ -36,13 +36,13 @@ pub fn replace_file_atomically(src: &Path, dest: &Path) -> Result<()> {
     let dir = dest.parent().ok_or_else(|| fail("The install location has no folder"))?;
     let name = dest.file_name().ok_or_else(|| fail("The install location has no file name"))?.to_string_lossy().into_owned();
     // Keep the old mode, but make sure the owner can run it.
-    let mode = fs::metadata(dest).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o755) | 0o100;
+    let mode = fs::metadata(dest).ok().and_then(|m| sys::mode(&m)).unwrap_or(0o755) | 0o100;
     let tmp = dir.join(format!(".{name}.praeco-new-{}", std::process::id()));
     let result = (|| -> Result<()> {
         let mut from = File::open(src)?;
         let mut to = fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| denied(dir, &e))?;
         io::copy(&mut from, &mut to).map_err(|e| denied(&tmp, &e))?;
-        to.set_permissions(fs::Permissions::from_mode(mode))?;
+        sys::set_mode(&to, mode)?;
         to.sync_all()?;
         drop(to);
         fs::rename(&tmp, dest).map_err(|e| denied(dest, &e))?;
@@ -208,7 +208,7 @@ pub fn install_tarball_with(archive: &Path, exe: &Path, home: &Path, limits: Ext
     let home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
     let layout = find_layout(archive, &exe, &home, limits)?;
     let root = &layout.root;
-    let stage = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).prefix(".praeco-stage-").tempdir_in(root).map_err(|e| denied(root, &e))?;
+    let stage = sys::private_dir(".praeco-stage-", Some(root)).map_err(|e| denied(root, &e))?;
 
     let mut budget = Budget { limits, bytes: 0, entries: 0 };
     let mut ar = open_tar(archive)?;
@@ -247,7 +247,7 @@ pub fn install_tarball_with(archive: &Path, exe: &Path, home: &Path, limits: Ext
             let mode = ent.header().mode().unwrap_or(0o644) & 0o777;
             let mut f = File::create(&out)?;
             io::copy(&mut ent, &mut f).map_err(bad_archive)?;
-            f.set_permissions(fs::Permissions::from_mode(mode))?;
+            sys::set_mode(&f, mode)?;
             f.sync_all()?;
             extracted += 1;
         } else if ty.is_symlink() {
@@ -258,7 +258,7 @@ pub fn install_tarball_with(archive: &Path, exe: &Path, home: &Path, limits: Ext
             if let Some(p) = out.parent() {
                 fs::create_dir_all(p)?;
             }
-            std::os::unix::fs::symlink(&target, &out)?;
+            sys::symlink(&target, &out)?;
             extracted += 1;
         } else {
             return Err(fail(format!("The update archive contains something praeco will not unpack ({}); nothing was installed", path.display())));
@@ -295,9 +295,10 @@ fn commit_tree(stage: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     pub fn make_tgz(path: &Path, entries: &[(&str, &[u8], u32)], links: &[(&str, &str)]) {
         let gz = flate2::write::GzEncoder::new(File::create(path).unwrap(), flate2::Compression::fast());

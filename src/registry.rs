@@ -12,7 +12,7 @@ use crate::version;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use crate::sys;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -165,10 +165,10 @@ fn trusted(path: &Path, env: &Env, owner: u32, dir: bool) -> std::result::Result
     if m.is_dir() != dir {
         return Err(if dir { "not a folder".into() } else { "not a regular file".into() });
     }
-    if env.check_ownership && m.uid() != owner {
+    if env.check_ownership && !sys::owned_by(&m, owner) {
         return Err(format!("not owned by user {owner}"));
     }
-    if m.permissions().mode() & 0o022 != 0 {
+    if sys::others_can_write(&m) {
         return Err("writable by others".into());
     }
     Ok(())
@@ -228,7 +228,7 @@ pub fn save(env: &Env, app: &App) -> Result<PathBuf> {
     json.push(b'\n');
     let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
     tmp.write_all(&json)?;
-    tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    sys::set_mode(tmp.as_file(), 0o644)?;
     let path = dir.join(format!("{}.json", app.name));
     tmp.persist(&path).map_err(|e| Error::from(e.error))?;
     Ok(path)
@@ -288,7 +288,7 @@ pub fn installed_version_within(app: &App, timeout: Duration) -> Result<String> 
     // A session of its own, so no terminal: during `omarchy update` the caller's
     // sudo is unlocked for its terminal, and this program (an AppImage or tarball
     // the user can write to) must not be able to use that.
-    crate::restart::make_session_leader(&mut cmd);
+    sys::detach(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| fail(format!("could not run {prog}: {e}")))?;
     let reader = |r: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {

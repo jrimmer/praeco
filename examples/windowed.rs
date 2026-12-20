@@ -1,0 +1,44 @@
+//! The app the Windows tests install and update: a window, and nothing else. At each
+//! start it adds a line to `starts.log` beside it: the version in `version.txt`, its
+//! process id, and its arguments.
+
+#[cfg(windows)]
+fn main() {
+    use std::io::Write as _;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    unsafe extern "system" fn proc(w: windows_sys::Win32::Foundation::HWND, m: u32, a: usize, b: isize) -> isize {
+        // SAFETY: plain window messages, as Windows passes them.
+        unsafe {
+            if m == WM_DESTROY {
+                PostQuitMessage(0);
+                return 0;
+            }
+            DefWindowProcW(w, m, a, b)
+        }
+    }
+    let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let version = std::fs::read_to_string(dir.join("version.txt")).unwrap_or_default();
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (class, title) = (wide("praeco-test"), wide("praeco test app"));
+    // SAFETY: the strings outlive the calls, and the message loop is the usual one.
+    unsafe {
+        let instance = GetModuleHandleW(std::ptr::null());
+        let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: instance, lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+        RegisterClassW(&wc);
+        let w = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, 300, 200, std::ptr::null_mut(), std::ptr::null_mut(), instance, std::ptr::null());
+        assert!(!w.is_null(), "no window");
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let mut log = std::fs::OpenOptions::new().append(true).create(true).open(dir.join("starts.log")).unwrap();
+        writeln!(log, "{} {} {}", version.trim(), std::process::id(), args.join(" ")).unwrap();
+        drop(log);
+        let mut msg = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn main() {}

@@ -10,7 +10,7 @@ use crate::detect::Env;
 use crate::error::Result;
 use crate::registry::App;
 use serde::Serialize;
-use std::os::unix::fs::PermissionsExt as _;
+use crate::sys;
 use std::path::{Path, PathBuf};
 
 const MARKER: &str = "# praeco-managed";
@@ -169,7 +169,7 @@ fn ensure_hook(env: &Env, os_release: &Path, file_name: &str, wanted: String, pr
     std::fs::create_dir_all(&dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
     std::io::Write::write_all(&mut tmp, wanted.as_bytes())?;
-    tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    sys::set_mode(tmp.as_file(), 0o755)?;
     tmp.persist(&path).map_err(|e| crate::error::Error::from(e.error))?;
     Ok(HookOutcome::Installed { path })
 }

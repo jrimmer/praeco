@@ -2,17 +2,19 @@
 //! Used identically by dialog mode, by the in-terminal worker, and by library
 //! callers; only the way administrator rights are obtained differs.
 
-use std::os::unix::fs::PermissionsExt as _;
 use crate::assets::{self, AssetPatterns};
 use crate::check::fetch_releases;
 use crate::detect::{self, Detection, Env, InstallKind, TRUSTED_PATH};
 use crate::error::{Error, ErrorCode, Result};
 use crate::files;
 use crate::http::Http;
+use crate::installer;
+use crate::key::Key;
 use crate::progress::Event;
 use crate::release::Release;
 use crate::signed::{self, Plan};
 use crate::source::Source;
+use crate::sys;
 use crate::verify;
 use crate::version;
 use std::ffi::OsString;
@@ -46,6 +48,13 @@ pub struct InstallOptions {
     /// Replaces `pkexec`/`sudo`: this argv is put in front of the package
     /// manager command. For tests and unusual setups (`doas`, a wrapper).
     pub escalation: Option<Vec<OsString>>,
+    /// The publisher's minisign key. When set, the release must also carry a signature
+    /// of the file by this key, for this version (see `key`).
+    pub publisher_key: Option<Key>,
+    /// Refuse a release without a packslip signature, also the first time.
+    pub require_signed: bool,
+    /// What a Windows installer is run with. Default: `/S`, silent.
+    pub installer_args: Vec<OsString>,
 }
 
 impl InstallOptions {
@@ -61,6 +70,9 @@ impl InstallOptions {
             token: None,
             env: Env::from_process(),
             escalation: None,
+            publisher_key: None,
+            require_signed: false,
+            installer_args: vec!["/S".into()],
         }
     }
 }
@@ -201,6 +213,7 @@ fn plain_kind(kind: InstallKind) -> &'static str {
         InstallKind::Rpm => "rpm package",
         InstallKind::AppImage => "AppImage",
         InstallKind::Tarball => "tarball install",
+        InstallKind::Nsis => "installer",
     }
 }
 
@@ -214,9 +227,23 @@ pub fn temp_base(tmpdir: Option<OsString>) -> PathBuf {
 }
 
 fn private_dir() -> Result<tempfile::TempDir> {
+    if cfg!(windows) {
+        return Ok(sys::private_dir("praeco-", None)?);
+    }
     let base = temp_base(std::env::var_os("TMPDIR"));
     let base = std::fs::canonicalize(&base).unwrap_or(base);
-    Ok(tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).prefix("praeco-").tempdir_in(base)?)
+    Ok(sys::private_dir("praeco-", Some(&base))?)
+}
+
+/// A downloaded file that passed every check.
+struct Verified {
+    dir: tempfile::TempDir,
+    file: PathBuf,
+    digest: String,
+    version: String,
+    kind: InstallKind,
+    det: Detection,
+    escalation: Vec<OsString>,
 }
 
 /// Run the whole pipeline. Emits `resolving`, `downloading`, `verifying`,
@@ -227,6 +254,35 @@ pub fn install(opts: &InstallOptions, emit: &mut dyn FnMut(&Event)) -> Result<In
 }
 
 pub fn install_with(http: &Http, opts: &InstallOptions, emit: &mut dyn FnMut(&Event)) -> Result<Installed> {
+    apply(opts, fetch(http, opts, emit)?, &mut |_| Ok(()), emit)
+}
+
+/// Like `install`, but calls `quit` once the download has passed its checks and before
+/// anything is replaced, for installs where the app has to quit first
+/// (`InstallKind::quits_first`). An error from `quit` stops the update.
+pub fn install_after(opts: &InstallOptions, quit: &mut Quit, emit: &mut dyn FnMut(&Event)) -> Result<Installed> {
+    apply(opts, fetch(&Http::for_source(&opts.source), opts, emit)?, quit, emit)
+}
+
+pub type Quit<'a> = dyn FnMut(&mut dyn FnMut(&Event)) -> Result<()> + 'a;
+
+/// For a Windows app that links praeco and updates itself: download, check, start the
+/// installer, and return without waiting for it. The caller then quits at once, so its
+/// files can be replaced. The installer has to start the app again; `opts.installer_args`
+/// says how (`/P /R /UPDATE` for one made by Tauri). Returns the version.
+pub fn hand_over(opts: &InstallOptions, emit: &mut dyn FnMut(&Event)) -> Result<String> {
+    let v = fetch(&Http::for_source(&opts.source), opts, emit)?;
+    if !v.kind.quits_first() {
+        return Err(Error::new(ErrorCode::Unsupported, format!("A {} has no installer to hand over to", plain_kind(v.kind))));
+    }
+    emit(&Event::Installing { kind: v.kind, message: "Starting the installer. The app closes now and opens again when it is done.".into() });
+    installer::start(&v.file, &v.digest, &opts.installer_args, &v.det.target)?;
+    // The installer runs from this folder, so it stays.
+    let _ = v.dir.keep();
+    Ok(v.version)
+}
+
+fn fetch(http: &Http, opts: &InstallOptions, emit: &mut dyn FnMut(&Event)) -> Result<Verified> {
     emit(&Event::Resolving { version: opts.version.trim_start_matches(['v', 'V']).to_string() });
 
     let det: Detection = detect::detect(&opts.env, &opts.exe);
@@ -252,6 +308,13 @@ pub fn install_with(http: &Http, opts: &InstallOptions, emit: &mut dyn FnMut(&Ev
     // A packslip bundle, when the release has one, replaces the checksum check.
     let plan = signed::plan(http, &opts.source, release, opts.token.as_deref(), &opts.env)?;
 
+    if opts.require_signed && matches!(plan, Plan::Unsigned) {
+        return Err(Error::new(
+            ErrorCode::SignatureMissing,
+            format!("Release {} of {} is not signed, and this app only takes signed releases. It was not installed.", release.tag, opts.source.label()),
+        ));
+    }
+
     let dir = private_dir()?;
     let file = verify::download(http, &opts.source, release, asset, dir.path(), &mut |bytes, total| {
         emit(&Event::Downloading { asset: asset.name.clone(), bytes, total });
@@ -268,7 +331,15 @@ pub fn install_with(http: &Http, opts: &InstallOptions, emit: &mut dyn FnMut(&Ev
         Plan::Unsigned => verify::verify(http, &opts.source, release, asset, &file)?,
     };
 
-    let version = release.version.to_string();
+    if let Some(key) = &opts.publisher_key {
+        key.check(http, &opts.source, release, asset, &file)?;
+        emit(&Event::Signed { project: opts.source.label(), signer: "the publisher's key".into() });
+    }
+    Ok(Verified { dir, file, digest, version: release.version.to_string(), kind, det, escalation })
+}
+
+fn apply(opts: &InstallOptions, v: Verified, quit: &mut Quit, emit: &mut dyn FnMut(&Event)) -> Result<Installed> {
+    let Verified { dir: _dir, file, digest, version, kind, det, escalation } = v;
     match kind {
         InstallKind::Pacman | InstallKind::Deb | InstallKind::Rpm => {
             let cmd = package_command(kind, &file, &opts.env)?;
@@ -279,6 +350,11 @@ pub fn install_with(http: &Http, opts: &InstallOptions, emit: &mut dyn FnMut(&Ev
             let who = if escalation.is_empty() { "" } else { " Administrator permission is needed." };
             emit(&Event::Installing { kind, message: format!("Installing the {}.{who}", plain_kind(kind)) });
             run_elevated(&escalation, &cmd, opts.in_terminal)?;
+        }
+        InstallKind::Nsis => {
+            quit(emit)?;
+            emit(&Event::Installing { kind, message: "Running the new version's installer.".into() });
+            installer::run(&file, &digest, &opts.installer_args, &det.target)?;
         }
         InstallKind::AppImage => {
             emit(&Event::Installing { kind, message: format!("Replacing {} with the new version.", det.target.display()) });
@@ -303,7 +379,7 @@ pub struct AssetInfo {
 /// What `praeco check --exe` and `praeco detect` report about installing.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct InstallInfo {
-    /// `pacman`, `deb`, `rpm`, `appimage`, `tarball` or `unsupported`.
+    /// `pacman`, `deb`, `rpm`, `appimage`, `tarball`, `nsis` or `unsupported`.
     pub kind: String,
     /// Can praeco update this install (and, when a release was given, is there a file for it)?
     pub supported: bool,

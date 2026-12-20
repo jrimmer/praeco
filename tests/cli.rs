@@ -1,3 +1,4 @@
+#![cfg(unix)]
 mod common;
 use common::*;
 use serde_json::Value;

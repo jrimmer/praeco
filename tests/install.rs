@@ -1,3 +1,4 @@
+#![cfg(unix)]
 mod common;
 use common::*;
 use praeco::install::{install, package_command, resolve_escalation, InstallOptions, Mode};

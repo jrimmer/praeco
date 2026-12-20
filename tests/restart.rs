@@ -1,3 +1,4 @@
+#![cfg(unix)]
 use praeco::restart::{is_running, launch_detached, restart, RestartSpec};
 use praeco::ErrorCode;
 use std::ffi::OsString;
