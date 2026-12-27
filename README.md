@@ -1,6 +1,6 @@
 # praeco
 
-Update checks and in-place updates for Linux and Windows desktop apps released on GitHub or Forgejo.
+Update checks and in-place updates for Linux, Windows and macOS desktop apps released on GitHub or Forgejo.
 
 praeco is a Rust library and a command-line tool. It does all the update logic: it
 asks a release source what is new, works out how the running app was installed,
@@ -20,8 +20,8 @@ to be installed. Elsewhere the same registrations work with `praeco update-all`,
 hand or from a timer. See [Updating with the system](#updating-with-the-system-init-and-update-all).
 
 Linux on x86_64 and aarch64; each release has static binaries for both. Windows support is new:
-see [Windows](#windows) for what works there; releases carry no Windows binary yet, so build it or
-use the library. Asset
+see [Windows](#windows) for what works there. So is macOS: see [macOS](#macos). Releases carry no
+Windows or macOS binary yet, so build it or use the library. Asset
 selection follows the machine's architecture (`x86_64`/`amd64`, `aarch64`/`arm64`, ...).
 
 **Signed releases, thanks to [packslip](https://github.com/jdx/packslip).** An app can
@@ -50,6 +50,7 @@ bigger, and building it from source needs a newer Rust and a C compiler.
 - [Dialog mode, terminal mode and the fallback](#dialog-mode-terminal-mode-and-the-fallback)
 - [Restart](#restart)
 - [Windows](#windows)
+- [macOS](#macos)
 - [A publisher's own key](#a-publishers-own-key)
 - [Updating with the system: `init` and `update-all`](#updating-with-the-system-init-and-update-all)
   - [Launching praeco from an app](#launching-praeco-from-an-app)
@@ -190,7 +191,7 @@ Options for all commands:
 | Flag | Meaning |
 | --- | --- |
 | `--prereleases` | Include prereleases (default: stable only). For `install`, needed to install a prerelease version. |
-| `--asset-pattern KIND=GLOB` | Asset name pattern for `KIND` (`pacman`, `deb`, `rpm`, `appimage`, `tarball`, `nsis`). Repeatable; replaces that kind's defaults. `*` and `?` wildcards, case-insensitive. `{arch}` expands to the machine's architecture names. |
+| `--asset-pattern KIND=GLOB` | Asset name pattern for `KIND` (`pacman`, `deb`, `rpm`, `appimage`, `tarball`, `nsis`, `appbundle`). Repeatable; replaces that kind's defaults. `*` and `?` wildcards, case-insensitive. `{arch}` expands to the machine's architecture names. |
 | `--token-env NAME` | Environment variable holding an API token (default `PRAECO_TOKEN`) |
 | `--appimage PATH`, `--appdir PATH` | The AppImage the app runs from and its mount directory. Default: the `APPIMAGE` and `APPDIR` environment variables. |
 
@@ -296,7 +297,7 @@ an Install button at all:
 }
 ```
 
-`kind` is `pacman`, `deb`, `rpm`, `appimage`, `tarball`, `nsis` or `unsupported`.
+`kind` is `pacman`, `deb`, `rpm`, `appimage`, `tarball`, `nsis`, `appbundle` or `unsupported`.
 `supported` is false for `unsupported`, and also when the latest release has no file
 for this kind and architecture; `reason` says which.
 
@@ -616,6 +617,30 @@ opts.installer_args = ["/P", "/R", "/UPDATE"].map(Into::into).to_vec();
 praeco::hand_over(&opts, &mut |event| show(event))?;
 std::process::exit(0);
 ```
+
+## macOS
+
+praeco updates an application bundle, `MyApp.app`, from a `.tar.gz` of the new one.
+
+- **Detection.** The kind is `appbundle` when the executable is `MyApp.app/Contents/MacOS/<name>`
+  (symlinks resolved) and you can write to the folder the bundle is in. This is looked at before
+  anything else. It is `unsupported`, with what to do about it, for an app still on its disk image,
+  one in a folder you cannot change, and one macOS runs from a temporary copy because it was not
+  moved after the download (App Translocation). praeco never asks for administrator rights here.
+- **Asset.** `*.app.tar.gz`, for this architecture. It holds one `.app` at the top and nothing
+  else. Its name may differ from the installed one, the name of the executable in it may not.
+- **Making the archive.** macOS's `tar` stores extended attributes as extra `._*` files, which
+  break the code signature and are refused beside the bundle. Leave them out:
+  `COPYFILE_DISABLE=1 tar --no-xattrs -czf MyApp-aarch64.app.tar.gz MyApp.app`
+- **Install.** The archive is unpacked beside the installed bundle, with the same checks and
+  limits as a tarball. The two bundles are then swapped with renames, so no file of the old version
+  is left to break the signature. If the second rename fails, the old bundle is put back. The app
+  keeps running from the old files until it is restarted.
+- **Code signature.** praeco does not look at it. It checks the download as everywhere else; a
+  [publisher's own key](#a-publishers-own-key) works too. The file praeco downloads has no
+  quarantine mark, so macOS does not ask again whether to open the app.
+
+`init`, `update-all` and terminal mode are for Linux.
 
 ## A publisher's own key
 
@@ -1132,7 +1157,8 @@ Privilege handling:
 - AppImage installs run as the user and replace one file: the AppImage itself (at its
   real path). Tarball installs run as the user and write only below the app's own
   folder, which is never your home folder, its parents, or `/`; entries outside it,
-  unsafe paths, and decompression bombs are refused (details above).
+  unsafe paths, and decompression bombs are refused (details above). A macOS update runs as the
+  user and replaces one bundle, under the same checks.
 - `PRAECO_ESCALATION_CMD` (replaces the `pkexec`/`sudo` prefix) and
   `PRAECO_TRUSTED_DIRS` exist only in debug builds, for the test suite. Release builds
   ignore them.
@@ -1142,6 +1168,7 @@ Privilege handling:
 ## Limitations
 
 - On Windows: only apps installed with NSIS, and no `init`, `update-all` or terminal mode.
+- On macOS: only application bundles in a folder you can write to.
 - The tarball install needs the archive to contain the app's executable under the same
   file name, and does not delete files that a newer version no longer ships.
 - The polkit-agent probe is a heuristic (see above); pkexec's exit codes catch what

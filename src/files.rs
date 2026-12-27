@@ -1,7 +1,8 @@
-//! The two installs that need no administrator rights: replacing an AppImage
-//! and extracting a tarball over an existing install.
+//! The installs that need no administrator rights: replacing an AppImage or a macOS
+//! application, and extracting a tarball over an existing install.
 
 use crate::error::{Error, ErrorCode, Result};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io;
 use crate::sys;
@@ -210,6 +211,15 @@ pub fn install_tarball_with(archive: &Path, exe: &Path, home: &Path, limits: Ext
     let root = &layout.root;
     let stage = sys::private_dir(".praeco-stage-", Some(root)).map_err(|e| denied(root, &e))?;
 
+    unpack(archive, stage.path(), &layout.prefix, limits)?;
+    commit_tree(stage.path(), root)?;
+    sync_dir(root);
+    Ok(())
+}
+
+/// Extract what `archive` holds below `prefix` into `stage`. Any entry that is unsafe or
+/// outside the prefix is an error.
+fn unpack(archive: &Path, stage: &Path, prefix: &[String], limits: ExtractLimits) -> Result<()> {
     let mut budget = Budget { limits, bytes: 0, entries: 0 };
     let mut ar = open_tar(archive)?;
     let mut extracted = 0usize;
@@ -227,17 +237,17 @@ pub fn install_tarball_with(archive: &Path, exe: &Path, home: &Path, limits: Ext
         if parts.is_empty() {
             continue; // the "./" entry
         }
-        if !parts.starts_with(&layout.prefix) {
+        if !parts.starts_with(prefix) {
             return Err(fail(format!(
                 "The update archive contains {} outside the app's own folder; nothing was installed",
                 path.display()
             )));
         }
-        let rel = &parts[layout.prefix.len()..];
+        let rel = &parts[prefix.len()..];
         if rel.is_empty() {
             continue;
         }
-        let out = stage.path().join(rel.join("/"));
+        let out = stage.join(rel.join("/"));
         if ty.is_dir() {
             fs::create_dir_all(&out)?;
         } else if ty.is_file() {
@@ -267,8 +277,43 @@ pub fn install_tarball_with(archive: &Path, exe: &Path, home: &Path, limits: Ext
     if extracted == 0 {
         return Err(fail("The update archive was empty"));
     }
-    commit_tree(stage.path(), root)?;
-    sync_dir(root);
+    Ok(())
+}
+
+/// Replace the application bundle `app` with the one in `archive`, which must hold a single
+/// `.app` with the same executable, `Contents/MacOS/<exe>`. The name of the bundle in the
+/// archive does not matter: the user may have renamed theirs.
+///
+/// The new bundle is unpacked beside the old one, then the two are swapped with renames, so
+/// nothing of the old version stays behind: a leftover file would break the code signature.
+/// If the second rename fails, the old bundle is put back. The running app goes on from the
+/// old files until it exits.
+pub fn replace_bundle(archive: &Path, app: &Path, exe: &OsStr) -> Result<()> {
+    let dir = app.parent().ok_or_else(|| fail("The app has no folder"))?;
+    let stage = sys::private_dir(".praeco-stage-", Some(dir)).map_err(|e| denied(dir, &e))?;
+    let (new, old) = (stage.path().join("new"), stage.path().join("old"));
+    fs::create_dir(&new)?;
+    unpack(archive, &new, &[], ExtractLimits::default())?;
+
+    let top = fs::read_dir(&new)?.map(|e| Ok(e?.path())).collect::<io::Result<Vec<_>>>()?;
+    let [bundle] = top.as_slice() else {
+        return Err(fail("The update archive must hold one application and nothing else; nothing was installed"));
+    };
+    let program = fs::symlink_metadata(bundle.join("Contents/MacOS").join(exe));
+    if bundle.extension().is_none_or(|e| e != "app") || !program.is_ok_and(|m| m.is_file() && sys::is_executable(&m)) {
+        return Err(fail(format!("The update archive does not contain this app ({}); nothing was installed", exe.to_string_lossy())));
+    }
+
+    fs::rename(app, &old).map_err(|e| denied(app, &e))?;
+    if let Err(e) = fs::rename(bundle, app) {
+        if fs::rename(&old, app).is_err() {
+            // Never delete the only copy.
+            let kept = stage.keep().join("old");
+            return Err(fail(format!("Could not put the new version in place: {e}. The app is now at {}", kept.display())));
+        }
+        return Err(denied(app, &e));
+    }
+    sync_dir(dir);
     Ok(())
 }
 
@@ -501,5 +546,66 @@ mod tests {
         replace_file_atomically(&src, &link).unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link is still a link");
         assert_eq!(fs::read_to_string(&real).unwrap(), "new");
+    }
+
+    /// An installed app with a file the next version no longer has.
+    fn installed_app(dir: &Path) -> PathBuf {
+        let app = dir.join("My App.app");
+        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::write(app.join("Contents/MacOS/myapp"), "old").unwrap();
+        fs::write(app.join("Contents/gone"), "old").unwrap();
+        app
+    }
+
+    fn only_the_app_is_in(dir: &Path) {
+        let names: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["My App.app"]);
+    }
+
+    #[test]
+    fn a_bundle_is_replaced_whole() {
+        let (d, a) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let app = installed_app(d.path());
+        let tgz = a.path().join("a.app.tar.gz");
+        make_tgz(
+            &tgz,
+            &[("MyApp.app/Contents/MacOS/myapp", b"new", 0o755), ("MyApp.app/Contents/Frameworks/X/A/x", b"lib", 0o644)],
+            &[("MyApp.app/Contents/Frameworks/X/Current", "A")],
+        );
+        replace_bundle(&tgz, &app, OsStr::new("myapp")).unwrap();
+        let exe = app.join("Contents/MacOS/myapp");
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "new");
+        assert_eq!(fs::metadata(&exe).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read_link(app.join("Contents/Frameworks/X/Current")).unwrap(), PathBuf::from("A"));
+        assert!(!app.join("Contents/gone").exists(), "a file of the old version would break the signature");
+        only_the_app_is_in(d.path());
+    }
+
+    #[test]
+    fn a_bundle_that_does_not_fit_changes_nothing() {
+        let (d, a) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let app = installed_app(d.path());
+        let tgz = a.path().join("a.app.tar.gz");
+        let new: (&str, &[u8], u32) = ("MyApp.app/Contents/MacOS/myapp", b"new", 0o755);
+        type Files<'a> = Vec<(&'a str, &'a [u8], u32)>;
+        type Links<'a> = Vec<(&'a str, &'a str)>;
+        let bad: [(&str, Files, Links); 6] = [
+            ("another app", vec![("MyApp.app/Contents/MacOS/other", b"new", 0o755)], vec![]),
+            ("not executable", vec![("MyApp.app/Contents/MacOS/myapp", b"new", 0o644)], vec![]),
+            ("not a bundle", vec![("MyApp/Contents/MacOS/myapp", b"new", 0o755)], vec![]),
+            ("a second thing beside it", vec![new, ("._MyApp.app", b"x", 0o644)], vec![]),
+            ("a link out of it", vec![new], vec![("MyApp.app/Contents/x", "../../../x")]),
+            ("the program is a link", vec![("MyApp.app/Contents/MacOS/real", b"new", 0o755)], vec![("MyApp.app/Contents/MacOS/myapp", "real")]),
+        ];
+        for (what, files, links) in bad {
+            make_tgz(&tgz, &files, &links);
+            assert!(replace_bundle(&tgz, &app, OsStr::new("myapp")).is_err(), "{what}");
+            assert_eq!(fs::read_to_string(app.join("Contents/MacOS/myapp")).unwrap(), "old", "{what}");
+            assert!(app.join("Contents/gone").exists(), "{what}");
+            only_the_app_is_in(d.path());
+        }
+        fs::write(&tgz, "not an archive").unwrap();
+        assert!(replace_bundle(&tgz, &app, OsStr::new("myapp")).is_err());
+        only_the_app_is_in(d.path());
     }
 }

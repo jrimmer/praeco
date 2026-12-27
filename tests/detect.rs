@@ -132,3 +132,52 @@ fn polkit_agent_probe() {
     mk("302", "quickshell");
     assert!(polkit_agent_running(&env), "Omarchy's shell hosts the agent");
 }
+
+#[test]
+fn a_mac_application_is_replaced_as_a_whole() {
+    let r = rig();
+    let app = std::fs::canonicalize(&r.home).unwrap().join("Applications/My App.app");
+    let exe = app.join("Contents/MacOS/myapp");
+    write_exec(&exe, "old");
+    let mut env = env_with(&r.bin, &r.home);
+    assert_eq!(detect(&env, &exe).kind, Some(InstallKind::Tarball), "elsewhere .app means nothing");
+    env.macos = true;
+    let d = detect(&env, &exe);
+    assert_eq!((d.kind, d.target), (Some(InstallKind::AppBundle), app.clone()));
+    assert_eq!(std::fs::read_dir(app.parent().unwrap()).unwrap().count(), 1, "looking leaves nothing behind");
+
+    // Started through a link.
+    let link = r.home.join("myapp");
+    std::os::unix::fs::symlink(&exe, &link).unwrap();
+    assert_eq!(detect(&env, &link).target, app);
+
+    // A program that is no bundle's is judged as before.
+    let tool = r.home.join("tool/bin/myapp");
+    write_exec(&tool, "old");
+    assert_eq!(detect(&env, &tool).kind, Some(InstallKind::Tarball));
+}
+
+#[test]
+fn a_mac_application_that_cannot_be_replaced_says_what_to_do() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = rig();
+    let mut env = env_with(&r.bin, &r.home);
+    env.macos = true;
+    let copy = r.home.join("AppTranslocation/1234/d/MyApp.app/Contents/MacOS/myapp");
+    write_exec(&copy, "old");
+    let d = detect(&env, &copy);
+    assert_eq!(d.kind, None);
+    assert!(d.reason.contains("Applications folder"), "{}", d.reason);
+
+    let shared = r.home.join("shared");
+    let exe = shared.join("MyApp.app/Contents/MacOS/myapp");
+    write_exec(&exe, "old");
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let writable = tempfile::tempfile_in(&shared).is_ok(); // root can write anywhere
+    let d = detect(&env, &exe);
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !writable {
+        assert_eq!(d.kind, None);
+        assert!(d.reason.contains("Move the app"), "{}", d.reason);
+    }
+}

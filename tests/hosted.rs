@@ -5,6 +5,7 @@ use praeco::hook::{ensure_app_hook, ensure_omarchy_hook, remove_app_hook, HookOu
 use praeco::registry::{App, SourceSpec};
 use praeco::updateall::{update_hosted, Options, Status, UpdateMode};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 fn hosted(name: &str, prog: &Path, args: &[&str]) -> App {
@@ -112,6 +113,7 @@ fn the_app_hook_is_refused_elsewhere_and_for_programs_that_may_vanish() {
     assert!(matches!(shared, HookOutcome::Installed { .. }));
 }
 
+#[cfg(target_os = "linux")]
 /// An app that records how the hook ran it: its arguments, its session, what stdin was.
 fn recording_app(dir: &Path) -> (PathBuf, PathBuf) {
     let out = dir.join("ran.txt");
@@ -120,6 +122,7 @@ fn recording_app(dir: &Path) -> (PathBuf, PathBuf) {
     (app, out)
 }
 
+#[cfg(target_os = "linux")]
 /// Run the hook with a pipe for stdin, so "stdin was closed to /dev/null" can only come from the hook itself
 /// (the harness may well have /dev/null as its own stdin).
 fn run_hook(path: &Path) -> std::process::Output {
@@ -133,6 +136,7 @@ fn run_hook(path: &Path) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 
+#[cfg(target_os = "linux")] // reads /proc
 #[test]
 fn the_hook_script_runs_the_command_detached_and_never_fails_the_update() {
     let r = rig();

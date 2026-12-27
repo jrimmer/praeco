@@ -214,6 +214,7 @@ fn plain_kind(kind: InstallKind) -> &'static str {
         InstallKind::AppImage => "AppImage",
         InstallKind::Tarball => "tarball install",
         InstallKind::Nsis => "installer",
+        InstallKind::AppBundle => "Mac application",
     }
 }
 
@@ -369,6 +370,12 @@ fn apply(opts: &InstallOptions, v: Verified, quit: &mut Quit, emit: &mut dyn FnM
             emit(&Event::Installing { kind, message: format!("Unpacking the new version over {}.", det.target.display()) });
             files::install_tarball(&file, &det.target, opts.env.home.as_deref().unwrap_or(Path::new("/")))?;
         }
+        InstallKind::AppBundle => {
+            emit(&Event::Installing { kind, message: format!("Replacing {} with the new version.", det.target.display()) });
+            // `exe` can be a link; its real name is the one in the bundle.
+            let exe = std::fs::canonicalize(&opts.exe)?;
+            files::replace_bundle(&file, &det.target, exe.file_name().unwrap_or_default())?;
+        }
     }
     let done = Installed { version, kind };
     emit(&Event::Installed { version: done.version.clone(), kind });
@@ -384,13 +391,13 @@ pub struct AssetInfo {
 /// What `praeco check --exe` and `praeco detect` report about installing.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct InstallInfo {
-    /// `pacman`, `deb`, `rpm`, `appimage`, `tarball`, `nsis` or `unsupported`.
+    /// `pacman`, `deb`, `rpm`, `appimage`, `tarball`, `nsis`, `appbundle` or `unsupported`.
     pub kind: String,
     /// Can praeco update this install (and, when a release was given, is there a file for it)?
     pub supported: bool,
     pub reason: String,
     pub detail: Option<String>,
-    /// The file an update replaces.
+    /// What an update replaces.
     pub target: String,
     /// The asset that would be downloaded from the release.
     pub asset: Option<AssetInfo>,

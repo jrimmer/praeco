@@ -21,6 +21,7 @@ impl Default for AssetPatterns {
         map.insert(InstallKind::AppImage, vec!["*.AppImage".to_string()]);
         map.insert(InstallKind::Tarball, vec!["*.tar.gz".to_string()]);
         map.insert(InstallKind::Nsis, vec!["*setup*.exe".to_string()]);
+        map.insert(InstallKind::AppBundle, vec!["*.app.tar.gz".to_string()]);
         AssetPatterns { map }
     }
 }
@@ -35,7 +36,7 @@ impl AssetPatterns {
     /// Several overrides for the same kind accumulate.
     pub fn apply_override(&mut self, spec: &str, seen: &mut Vec<InstallKind>) -> Result<(), String> {
         let (k, g) = spec.split_once('=').ok_or_else(|| format!("'{spec}' should look like pacman=GLOB"))?;
-        let kind = InstallKind::parse(k).ok_or_else(|| format!("'{k}' is not an install kind (pacman, deb, rpm, appimage, tarball, nsis)"))?;
+        let kind = InstallKind::parse(k).ok_or_else(|| format!("'{k}' is not an install kind (pacman, deb, rpm, appimage, tarball, nsis, appbundle)"))?;
         if g.is_empty() {
             return Err(format!("'{spec}' has an empty pattern"));
         }
@@ -133,6 +134,8 @@ pub fn select<'a>(release: &'a Release, kind: InstallKind, patterns: &AssetPatte
         .assets
         .iter()
         .filter(|a| globs.iter().any(|g| glob_match(g, &a.name)))
+        // A Mac application is a .tar.gz too, and never what a tarball install wants.
+        .filter(|a| kind != InstallKind::Tarball || !a.name.to_lowercase().ends_with(".app.tar.gz"))
         .filter_map(|a| arch_score(&a.name, arch).map(|s| (s, a)))
         .max_by(|(sa, a), (sb, b)| sa.cmp(sb).then_with(|| b.name.cmp(&a.name)))
         .map(|(_, a)| a)
@@ -196,6 +199,16 @@ mod tests {
         // An arch-less asset is acceptable; an other-arch one never is.
         assert_eq!(select(&r, InstallKind::Tarball, &p, "aarch64").unwrap().name, "app-1.0.tar.gz");
         assert!(select(&release(&["app-x86_64.rpm"]), InstallKind::Rpm, &p, "aarch64").is_none());
+    }
+
+    #[test]
+    fn a_mac_application_is_not_a_tarball() {
+        let p = AssetPatterns::default();
+        let r = release(&["myapp-aarch64.app.tar.gz", "myapp-linux.tar.gz"]);
+        assert_eq!(select(&r, InstallKind::Tarball, &p, "aarch64").unwrap().name, "myapp-linux.tar.gz");
+        assert_eq!(select(&r, InstallKind::AppBundle, &p, "aarch64").unwrap().name, "myapp-aarch64.app.tar.gz");
+        assert!(select(&r, InstallKind::AppBundle, &p, "x86_64").is_none());
+        assert!(select(&release(&["myapp-aarch64.app.tar.gz"]), InstallKind::Tarball, &p, "aarch64").is_none());
     }
 
     #[test]

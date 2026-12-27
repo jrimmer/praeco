@@ -1,4 +1,4 @@
-# Tests on Linux and Windows. The Windows tests install and update a real app.
+# Tests on Linux, macOS and Windows. The Windows tests install and update a real app.
 name: Test
 
 on:
@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025]
+        os: [ubuntu-24.04, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:

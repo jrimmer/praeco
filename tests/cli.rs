@@ -428,6 +428,7 @@ fn detach_refuses_an_existing_file_and_a_shared_directory() {
     assert_eq!(std::fs::read_to_string(&i.img).unwrap(), "OLD", "nothing was installed");
 }
 
+#[cfg(target_os = "linux")] // reads /proc
 #[test]
 fn praeco_inside_an_appimage_mount_runs_from_a_private_copy_when_it_will_outlive_the_app() {
     let i = appimage_install(b"NEW");
@@ -487,7 +488,7 @@ fn a_bogus_appdir_never_causes_a_relocation_loop() {
     let before = count();
     for appdir in ["/tmp", "/", "/usr"] {
         let mut args = base_args(&i.server, "install").iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        for a in ["--version", "1.0.5", "--exe", "/tmp/x/myapp", "--appdir", appdir, "--appimage", i.img.to_str().unwrap(), "--restart", "--", "/bin/true"] {
+        for a in ["--version", "1.0.5", "--exe", "/tmp/x/myapp", "--appdir", appdir, "--appimage", i.img.to_str().unwrap(), "--restart", "--", "true"] {
             args.push(a.to_string());
         }
         let mut c = praeco();
@@ -513,7 +514,7 @@ fn a_bogus_appdir_never_causes_a_relocation_loop() {
     let inside = mount.join("usr/bin/praeco");
     std::fs::copy(env!("CARGO_BIN_EXE_praeco"), &inside).unwrap();
     let mut args = base_args(&i.server, "install").iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    for a in ["--version", "1.0.5", "--exe", "/tmp/.mount_x/usr/bin/myapp", "--appdir", "/tmp/.mount_x", "--appimage", i.img.to_str().unwrap(), "--restart", "--", "/bin/true"] {
+    for a in ["--version", "1.0.5", "--exe", "/tmp/.mount_x/usr/bin/myapp", "--appdir", "/tmp/.mount_x", "--appimage", i.img.to_str().unwrap(), "--restart", "--", "true"] {
         args.push(a.to_string());
     }
     let out = output_retrying(Command::new(&inside).args(&args).env_remove("PRAECO_SELF_COPY_DIR"));
