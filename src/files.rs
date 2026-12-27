@@ -280,6 +280,15 @@ fn unpack(archive: &Path, stage: &Path, prefix: &[String], limits: ExtractLimits
     Ok(())
 }
 
+/// Move `app` to `old` and `new` to `app`. If the second move fails, `app` is put back;
+/// `old` still exists afterwards only if that failed too.
+fn swap(new: &Path, app: &Path, old: &Path) -> io::Result<()> {
+    fs::rename(app, old)?;
+    fs::rename(new, app).inspect_err(|_| {
+        let _ = fs::rename(old, app);
+    })
+}
+
 /// Replace the application bundle `app` with the one in `archive`, which must hold a single
 /// `.app` with the same executable, `Contents/MacOS/<exe>`. The name of the bundle in the
 /// archive does not matter: the user may have renamed theirs.
@@ -304,10 +313,9 @@ pub fn replace_bundle(archive: &Path, app: &Path, exe: &OsStr) -> Result<()> {
         return Err(fail(format!("The update archive does not contain this app ({}); nothing was installed", exe.to_string_lossy())));
     }
 
-    fs::rename(app, &old).map_err(|e| denied(app, &e))?;
-    if let Err(e) = fs::rename(bundle, app) {
-        if fs::rename(&old, app).is_err() {
-            // Never delete the only copy.
+    if let Err(e) = swap(bundle, app, &old) {
+        if old.exists() {
+            // Putting it back failed too. Never delete the only copy.
             let kept = stage.keep().join("old");
             return Err(fail(format!("Could not put the new version in place: {e}. The app is now at {}", kept.display())));
         }
@@ -578,6 +586,18 @@ mod tests {
         assert_eq!(fs::metadata(&exe).unwrap().permissions().mode() & 0o777, 0o755);
         assert_eq!(fs::read_link(app.join("Contents/Frameworks/X/Current")).unwrap(), PathBuf::from("A"));
         assert!(!app.join("Contents/gone").exists(), "a file of the old version would break the signature");
+        only_the_app_is_in(d.path());
+    }
+
+    #[test]
+    fn the_old_bundle_comes_back_when_the_new_one_cannot_be_put_in_place() {
+        let (d, a) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let app = installed_app(d.path());
+        let old = a.path().join("old");
+        swap(&a.path().join("missing"), &app, &old).unwrap_err();
+        assert_eq!(fs::read_to_string(app.join("Contents/MacOS/myapp")).unwrap(), "old");
+        assert!(app.join("Contents/gone").exists());
+        assert!(!old.exists());
         only_the_app_is_in(d.path());
     }
 

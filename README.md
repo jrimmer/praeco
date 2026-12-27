@@ -638,7 +638,7 @@ praeco updates an application bundle, `MyApp.app`, from a `.tar.gz` of the new o
   keeps running from the old files until it is restarted.
 - **Code signature.** praeco does not look at it. It checks the download as everywhere else; a
   [publisher's own key](#a-publishers-own-key) works too. The file praeco downloads has no
-  quarantine mark, so macOS does not ask again whether to open the app.
+  quarantine mark.
 
 `init`, `update-all` and terminal mode are for Linux.
 
