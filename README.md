@@ -633,9 +633,9 @@ praeco updates an application bundle, `MyApp.app`, from a `.tar.gz` of the new o
   break the code signature and are refused beside the bundle. Leave them out:
   `COPYFILE_DISABLE=1 tar --no-xattrs -czf MyApp-aarch64.app.tar.gz MyApp.app`
 - **Install.** The archive is unpacked beside the installed bundle, with the same checks and
-  limits as a tarball. The two bundles are then swapped with renames, so no file of the old version
-  is left to break the signature. If the second rename fails, the old bundle is put back. The app
-  keeps running from the old files until it is restarted.
+  limits as a tarball. macOS exchanges the old and new bundles in one operation. If your
+  volume cannot do this, the old app stays in place. Download the new app and install it
+  manually after quitting the old one.
 - **Code signature.** praeco does not look at it. It checks the download as everywhere else; a
   [publisher's own key](#a-publishers-own-key) works too. The file praeco downloads has no
   quarantine mark.

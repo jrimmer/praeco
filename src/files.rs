@@ -280,6 +280,26 @@ fn unpack(archive: &Path, stage: &Path, prefix: &[String], limits: ExtractLimits
     Ok(())
 }
 
+/// Exchange both bundles at once. If the volume cannot do that, the installed app stays in place.
+#[cfg(target_os = "macos")]
+fn swap(new: &Path, app: &Path, _old: &Path) -> io::Result<()> {
+    use nix::libc;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let new = CString::new(new.as_os_str().as_bytes())?;
+    let app = CString::new(app.as_os_str().as_bytes())?;
+    // SAFETY: both NUL-terminated paths stay alive for the call.
+    if unsafe { libc::renamex_np(new.as_ptr(), app.as_ptr(), libc::RENAME_SWAP) } == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    if e.raw_os_error().is_some_and(|code| [libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS].contains(&code)) {
+        return Err(io::Error::other("This volume cannot exchange apps safely. Download the new version and install it manually."));
+    }
+    Err(e)
+}
+
+#[cfg(not(target_os = "macos"))]
 /// Move `app` to `old` and `new` to `app`. If the second move fails, `app` is put back;
 /// `old` still exists afterwards only if that failed too.
 fn swap(new: &Path, app: &Path, old: &Path) -> io::Result<()> {
@@ -293,9 +313,9 @@ fn swap(new: &Path, app: &Path, old: &Path) -> io::Result<()> {
 /// `.app` with the same executable, `Contents/MacOS/<exe>`. The name of the bundle in the
 /// archive does not matter: the user may have renamed theirs.
 ///
-/// The new bundle is unpacked beside the old one, then the two are swapped with renames, so
+/// The new bundle is unpacked beside the old one, then the two are exchanged as a whole, so
 /// nothing of the old version stays behind: a leftover file would break the code signature.
-/// If the second rename fails, the old bundle is put back. The running app goes on from the
+/// On macOS a failed exchange leaves the old bundle in place. The running app goes on from the
 /// old files until it exits.
 pub fn replace_bundle(archive: &Path, app: &Path, exe: &OsStr) -> Result<()> {
     let dir = app.parent().ok_or_else(|| fail("The app has no folder"))?;
@@ -587,6 +607,19 @@ mod tests {
         assert_eq!(fs::read_link(app.join("Contents/Frameworks/X/Current")).unwrap(), PathBuf::from("A"));
         assert!(!app.join("Contents/gone").exists(), "a file of the old version would break the signature");
         only_the_app_is_in(d.path());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn both_apps_survive_an_interruption_just_after_exchange() {
+        let d = tempfile::tempdir().unwrap();
+        let app = installed_app(d.path());
+        let new = d.path().join("new.app");
+        fs::create_dir(&new).unwrap();
+        fs::write(new.join("marker"), "new").unwrap();
+        swap(&new, &app, &d.path().join("unused")).unwrap();
+        assert!(new.join("Contents/MacOS/myapp").is_file());
+        assert!(app.join("marker").is_file());
     }
 
     #[test]
