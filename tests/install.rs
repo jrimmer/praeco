@@ -221,6 +221,28 @@ fn tarball_install_end_to_end() {
     assert_eq!(std::fs::read_to_string(root.join("settings.keep")).unwrap(), "mine");
 }
 
+#[test]
+fn mac_application_install_end_to_end() {
+    let r = rig();
+    let app = r.home.join("Applications/My App.app");
+    let exe = app.join("Contents/MacOS/myapp");
+    write_exec(&exe, "old");
+    let name = "myapp-x86_64.app.tar.gz";
+    let archive = tgz(&[("MyApp.app/Contents/MacOS/myapp", b"new", 0o755), ("MyApp.app/Contents/Info.plist", b"plist", 0o644)]);
+    let good = r.server.publish_one("v1.0.5", name, &archive);
+    let bad = r.server.publish_one("v1.0.6", name, &archive);
+    r.server.serve_asset("v1.0.6", name, b"changed on the way");
+    r.server.publish_releases(vec![good, bad]);
+    let mut o = r.opts("1.0.6", &exe);
+    o.env.macos = true;
+    assert_eq!(install(&o, &mut |_| {}).unwrap_err().code, ErrorCode::ChecksumMismatch);
+    assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+    o.version = "1.0.5".into();
+    assert_eq!(install(&o, &mut |_| {}).unwrap().kind, InstallKind::AppBundle);
+    assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new");
+    assert!(app.join("Contents/Info.plist").exists());
+}
+
 // ---- privileged path: prove the exact commands without running them ----
 
 struct PkgRig {

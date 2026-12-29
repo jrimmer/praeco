@@ -55,6 +55,7 @@ fn a_process_that_will_not_quit_is_reported_and_nothing_is_started() {
     stubborn.wait().unwrap();
 }
 
+#[cfg(target_os = "linux")] // reads /proc
 #[test]
 fn relaunch_runs_in_its_own_session() {
     let d = tempfile::tempdir().unwrap();
@@ -71,6 +72,7 @@ fn relaunch_runs_in_its_own_session() {
     assert_ne!(session, unsafe_sid());
 }
 
+#[cfg(target_os = "linux")]
 fn unsafe_sid() -> u32 {
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
     let rest: Vec<&str> = stat[stat.rfind(')').unwrap() + 2..].split(' ').collect();

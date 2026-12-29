@@ -12,6 +12,11 @@
 - `--publisher-key` (`InstallOptions::publisher_key`) also requires a signature by the
   publisher's own minisign key, which must name the version.
 - `--require-signed` refuses a release without a packslip signature, also the first time.
+- macOS: an application bundle (`MyApp.app`) can be updated from a `*.app.tar.gz`, with the CLI or
+  the library. The kind is `appbundle`. The whole bundle is replaced, so its code signature
+  stays valid. See macOS in the README.
+- On macOS, praeco no longer takes every running app for one that has quit.
+- A tarball install no longer picks a `*.app.tar.gz`.
 - `InstallKind`, `InstallOptions`, `RestartSpec`, `Detection` and `Env` have new variants and fields, which matters to
   code that matches on or builds them in full. `restart::make_session_leader` is now
   `sys::detach`.

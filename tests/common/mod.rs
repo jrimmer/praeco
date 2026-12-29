@@ -191,7 +191,7 @@ pub fn write_exec(path: &Path, script: &str) {
 /// open for writing, the child inherits that handle until it execs, and exec-ing the file
 /// meanwhile fails with "Text file busy". Our own handle is closed by now, so wait for any
 /// such stray one: a read lease can only be taken when nobody has the file open for writing.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn wait_until_not_open_for_writing(path: &Path) {
     use std::os::fd::AsRawFd;
     let Ok(file) = std::fs::File::open(path) else { return };
@@ -209,6 +209,10 @@ fn wait_until_not_open_for_writing(path: &Path) {
         }
     }
 }
+
+/// Only Linux has leases. macOS runs a script that is still open for writing.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn wait_until_not_open_for_writing(_: &Path) {}
 
 /// A shim for a tool: logs its argv to `<dir>/<name>.log`, prints a line
 /// resembling a package query, and exits with `code`.
@@ -254,6 +258,7 @@ pub fn env_with(path_dir: &Path, home: &Path) -> Env {
         terminal: None,
         arch: "x86_64".into(),
         windows: false,
+        macos: false,
     }
 }
 

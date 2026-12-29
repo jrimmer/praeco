@@ -18,11 +18,20 @@ pub enum InstallKind {
     Tarball,
     /// A Windows app put there by an NSIS installer.
     Nsis,
+    /// A macOS application bundle, `MyApp.app`.
+    AppBundle,
 }
 
 impl InstallKind {
-    pub const ALL: [InstallKind; 6] =
-        [InstallKind::Pacman, InstallKind::Deb, InstallKind::Rpm, InstallKind::AppImage, InstallKind::Tarball, InstallKind::Nsis];
+    pub const ALL: [InstallKind; 7] = [
+        InstallKind::Pacman,
+        InstallKind::Deb,
+        InstallKind::Rpm,
+        InstallKind::AppImage,
+        InstallKind::Tarball,
+        InstallKind::Nsis,
+        InstallKind::AppBundle,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -32,6 +41,7 @@ impl InstallKind {
             InstallKind::AppImage => "appimage",
             InstallKind::Tarball => "tarball",
             InstallKind::Nsis => "nsis",
+            InstallKind::AppBundle => "appbundle",
         }
     }
 
@@ -44,7 +54,7 @@ impl InstallKind {
         self == InstallKind::Nsis
     }
 
-    /// Package kinds need administrator rights; AppImage and tarball do not.
+    /// Package kinds need administrator rights; the others do not.
     pub fn needs_root(self) -> bool {
         matches!(self, InstallKind::Pacman | InstallKind::Deb | InstallKind::Rpm)
     }
@@ -93,6 +103,8 @@ pub struct Env {
     pub arch: String,
     /// Detect and install the Windows way.
     pub windows: bool,
+    /// Look for a macOS application bundle first.
+    pub macos: bool,
 }
 
 fn nonempty(v: Option<OsString>) -> Option<OsString> {
@@ -127,6 +139,7 @@ impl Env {
             terminal: var("TERMINAL").map(|s| s.to_string_lossy().into_owned()),
             arch: std::env::consts::ARCH.to_string(),
             windows: cfg!(windows),
+            macos: cfg!(target_os = "macos"),
         }
     }
 
@@ -174,7 +187,7 @@ impl Env {
 pub struct Detection {
     /// `None` means unsupported; see `reason`.
     pub kind: Option<InstallKind>,
-    /// The file an update replaces: the .AppImage, or the executable.
+    /// What an update replaces: the .AppImage, the .app, or the executable.
     pub target: PathBuf,
     /// What the package manager said owns the file, when it did.
     pub detail: Option<String>,
@@ -199,11 +212,39 @@ fn detect_windows(exe: &Path) -> Detection {
     }
 }
 
-/// Decide how the app at `exe` was installed. On Windows, see `detect_windows`. Elsewhere, in order: AppImage, pacman, dpkg,
+/// The bundle `exe` is the program of: `MyApp.app` for `MyApp.app/Contents/MacOS/myapp`.
+fn bundle_of(exe: &Path) -> Option<&Path> {
+    let macos = exe.parent()?;
+    let app = macos.parent()?.parent()?;
+    (macos.ends_with("Contents/MacOS") && app.extension().is_some_and(|e| e == "app")).then_some(app)
+}
+
+/// On macOS: an application bundle in a folder this user can write to.
+fn detect_bundle(app: &Path) -> Detection {
+    let found = |kind, reason| Detection { kind, target: app.to_path_buf(), detail: None, reason, all_users: false };
+    // Until the user moves a downloaded app, macOS runs it from a read-only copy at a random path.
+    if app.components().any(|c| c.as_os_str() == "AppTranslocation") {
+        return found(None, "macOS runs this app from a temporary copy. Quit it, move it to the Applications folder and open it from there.".into());
+    }
+    // A disk image is read-only; so is Applications for someone who is not an administrator.
+    if !app.parent().is_some_and(|d| sys::private_dir(".praeco-", Some(d)).is_ok()) {
+        return found(None, format!("You cannot change the folder {} is in. Move the app to an Applications folder of yours and open it from there.", app.display()));
+    }
+    found(Some(InstallKind::AppBundle), format!("Running from the application {}", app.display()))
+}
+
+/// Decide how the app at `exe` was installed. On Windows, see `detect_windows`; an application
+/// bundle on macOS, see `detect_bundle`. Elsewhere, in order: AppImage, pacman, dpkg,
 /// rpm, tarball under the user's home, otherwise unsupported.
 pub fn detect(env: &Env, exe: &Path) -> Detection {
     if env.windows {
         return detect_windows(exe);
+    }
+    if env.macos {
+        let real = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+        if let Some(app) = bundle_of(&real) {
+            return detect_bundle(app);
+        }
     }
     if let Some(img) = &env.appimage {
         // APPDIR must be known and contain the executable: a stray APPIMAGE

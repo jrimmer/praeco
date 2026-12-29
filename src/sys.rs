@@ -1,4 +1,4 @@
-//! The small things that differ between Linux and Windows: file modes, owners,
+//! The small things that differ between Linux, macOS and Windows: file modes, owners,
 //! private folders, and starting a process that outlives this one.
 
 use std::io;
@@ -102,6 +102,11 @@ mod imp {
         if kill(Pid::from_raw(raw), None) == Err(Errno::ESRCH) {
             return false;
         }
+        not_a_zombie(raw)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn not_a_zombie(pid: i32) -> bool {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => {
                 let state = stat.rfind(')').and_then(|i| stat[i + 1..].trim_start().chars().next());
@@ -109,6 +114,19 @@ mod imp {
             }
             Err(_) => false,
         }
+    }
+
+    /// Only ESRCH confirms the process is gone. An unexpected error must
+    /// never be taken as permission to replace a running application.
+    #[cfg(target_os = "macos")]
+    fn not_a_zombie(pid: i32) -> bool {
+        use nix::{errno::Errno, libc};
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        Errno::clear(); // Do not attribute a stale ESRCH to this query.
+        // SAFETY: the buffer is as large as the size given, and is not read.
+        let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size) };
+        got > 0 || Errno::last() != Errno::ESRCH
     }
 
     fn send(pid: u32, signal: nix::sys::signal::Signal) -> io::Result<()> {

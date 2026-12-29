@@ -107,6 +107,7 @@ fn version_output_parsing() {
     assert_eq!(p(""), None);
 }
 
+#[cfg(target_os = "linux")] // reads /proc
 #[test]
 fn installed_version_runs_the_command_detached_from_the_terminal() {
     let r = rig();
